@@ -12,7 +12,7 @@ use crate::{
 /// Height reserved at the rail's bottom for the vertical player. Must
 /// cover the drawn block (spacing zeroed inside it) or its last row clips
 /// outside the panel; a few points of slack read as bottom padding.
-const RAIL_PLAYER_H: f32 = 244.0;
+pub(crate) const RAIL_PLAYER_H: f32 = 250.0;
 
 fn nav_icon(label: &str) -> Icon {
     match label {
@@ -219,10 +219,12 @@ impl OopyloApp {
                 }
                 // The pinned Settings row is 28pt open / 40pt in the rail.
                 let settings_h = 28.0 + 12.0 * (1.0 - openness);
-                // Vertical player zone: grows in over the last half of the
-                // collapse (and shrinks back out on expand), so nothing pops.
+                // Vertical player zone: grows in over the last third of the
+                // collapse (and shrinks back out on expand), after the
+                // capsule has morphed most of the way into the rail, so the
+                // hand-over reads as one continuous liquid move.
                 let rail_zone_t = if self.compact_player {
-                    ((0.5 - openness) / 0.5).clamp(0.0, 1.0)
+                    ((0.35 - openness) / 0.35).clamp(0.0, 1.0)
                 } else {
                     0.0
                 };
@@ -358,7 +360,7 @@ impl OopyloApp {
                     // Stack edge-to-edge: the default inter-widget spacing
                     // would push the last row outside the panel.
                     ui.spacing = 0.0;
-                    ui.space(6.0);
+                    ui.space(8.0);
                     let cur = self.current_track.clone();
                     let dur = cur
                         .as_ref()
@@ -453,14 +455,24 @@ impl OopyloApp {
                             vp_seek_req = Some(s);
                         }
                     });
-                    ui.space(2.0);
-                    ui.horizontal(|ui| {
-                        ui.caption(&crate::track::format_time(self.seek_secs as u32));
-                        ui.horizontal_right(|ui| {
-                            ui.caption(&crate::track::format_time(dur as u32));
+                    ui.space(3.0);
+                    // Both labels only when the rail column can hold them:
+                    // "2:34"+"5:16" overlapped into "2:345:16" at 44pt.
+                    let elapsed = crate::track::format_time(self.seek_secs as u32);
+                    let total = crate::track::format_time(dur as u32);
+                    if content_w >= 56.0 {
+                        ui.horizontal(|ui| {
+                            ui.caption(&elapsed);
+                            ui.horizontal_right(|ui| {
+                                ui.caption(&total);
+                            });
                         });
-                    });
-                    ui.space(6.0);
+                    } else {
+                        ui.horizontal_centered(|ui| {
+                            ui.caption(&elapsed);
+                        });
+                    }
+                    ui.space(8.0);
                     // Play / pause: the one big, easy target.
                     ui.horizontal_centered(|ui| {
                         let has = cur.is_some();
@@ -493,7 +505,7 @@ impl OopyloApp {
                             vp_play = true;
                         }
                     });
-                    ui.space(2.0);
+                    ui.space(4.0);
                     // Previous / next.
                     ui.horizontal_centered(|ui| {
                         let tint = |hov: bool, held: bool| {
@@ -522,7 +534,7 @@ impl OopyloApp {
                             vp_next = true;
                         }
                     });
-                    ui.space(2.0);
+                    ui.space(4.0);
                     // Shuffle / repeat (with the repeat-one badge).
                     ui.horizontal_centered(|ui| {
                         let one_layout =

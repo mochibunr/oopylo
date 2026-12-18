@@ -292,4 +292,4 @@ Format: `- <rule> (why: <reason>) [YYYY-MM-DD]`
 
 Lessons:
 
-- (none yet)
+- Always include `cargo build --release` (not just check/clippy/test) when verifying this app, and report its result (why: the user runs the built exe; check/test alone never produces it) [2026-12-19]

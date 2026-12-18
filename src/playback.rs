@@ -120,6 +120,18 @@ impl OopyloApp {
             self.loading = false;
             self.transport.state = Transport::Idle;
             self.status = "Provider unavailable".to_string();
+            return;
+        }
+        // Warm the next queue track's stream URL while this one plays:
+        // clicking Next then skips the resolve round trip (cached URLs
+        // are reused until they near expiry).
+        if let Some(pos) = self.queue_pos {
+            if let Some(next) = self.library.queue.get(pos + 1).cloned() {
+                let _ = self
+                    .provider
+                    .cmd
+                    .send(crate::provider::Command::Prefetch(next));
+            }
         }
     }
 

@@ -37,7 +37,7 @@ impl OopyloApp {
         };
         let favored = fav_ids.contains(&cur.video_id);
         let pal = self.palette();
-        let art_id = self.artwork.get(&cur.video_id).copied();
+        let art_id = self.hero_or_art(&cur.video_id);
         let avail_w = ui.available_width();
         // Cap by viewport height too, so transport/seek stay visible
         // above the player without scrolling at common window sizes.

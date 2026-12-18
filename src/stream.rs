@@ -134,6 +134,36 @@ impl StreamBuffer {
         self.cv.notify_all();
     }
 
+    /// Block until at least `min` bytes are buffered from byte 0 (or the
+    /// stream ended, failed, or the timeout elapsed). Called before handing
+    /// the buffer to the UI so decoder construction reads local data
+    /// instead of stalling the event loop on the network.
+    pub fn wait_prefetched(&self, min: u64, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let mut st = self.lock();
+        loop {
+            let end = contiguous_end(&st.ranges, 0);
+            if end >= min {
+                return true;
+            }
+            if matches!(
+                st.status,
+                BufferStatus::Failed(_) | BufferStatus::Aborted | BufferStatus::Complete
+            ) {
+                return end >= min;
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return false;
+            }
+            let (guard, _) = self
+                .cv
+                .wait_timeout(st, left)
+                .unwrap_or_else(|p| p.into_inner());
+            st = guard;
+        }
+    }
+
     /// Mark the buffer failed so waiting readers and the UI see the error
     /// instead of waiting on a fetcher that will never run.
     pub fn fail(&self, msg: impl Into<String>) {

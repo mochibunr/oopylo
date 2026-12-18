@@ -148,7 +148,13 @@ struct OopyloApp {
     provider: ProviderHandle,
     artwork: HashMap<String, ImageId>,
     artwork_requested: HashSet<String>,
+    /// Failed row artwork retried once already (avoids a per-frame retry loop).
+    artwork_retried: HashSet<String>,
     art_pending: usize,
+    /// High-res art for the current track: (video_id, image).
+    hero_art: Option<(String, ImageId)>,
+    /// Video id whose hero art request is in flight / done.
+    hero_requested: Option<String>,
     shuffle_bag: VecDeque<usize>,
     bag_for_len: usize,
     play_stack: Vec<TrackItem>,
@@ -170,6 +176,11 @@ struct OopyloApp {
     devices_cache: Vec<(String, bool)>,
     /// Fingerprint of the inputs home_picks was last computed from.
     home_key: Option<HomePicksKey>,
+    /// Query of the in-flight search (keys the result cache on completion).
+    pending_query: Option<String>,
+    /// Last completed search: re-submitting it shows results instantly
+    /// while the fresh request runs.
+    last_search: Option<(String, Vec<TrackItem>)>,
     vol_dragging: bool,
     media: MediaIntegration,
     sidebar_open: bool,
@@ -279,7 +290,10 @@ impl OopyloApp {
             downloads_dir: dl_dir,
             artwork: HashMap::new(),
             artwork_requested: HashSet::new(),
+            artwork_retried: HashSet::new(),
             art_pending: 0,
+            hero_art: None,
+            hero_requested: None,
             shuffle_bag: VecDeque::new(),
             bag_for_len: 0,
             play_stack: Vec::new(),
@@ -296,6 +310,8 @@ impl OopyloApp {
             lyrics_wrap_cache: None,
             devices_cache: Vec::new(),
             home_key: None,
+            pending_query: None,
+            last_search: None,
             vol_dragging: false,
             media: MediaIntegration::new(),
             sidebar_open: true,
@@ -387,6 +403,14 @@ impl OopyloApp {
         self.folder = F_SEARCH;
         self.library.push_recent_search(&q);
         self.save_library();
+        // Same query as last time: show its results immediately instead of
+        // an empty page while the network request runs.
+        if let Some((last_q, cached)) = &self.last_search {
+            if last_q == &q {
+                self.results = cached.clone();
+            }
+        }
+        self.pending_query = Some(q.clone());
         self.loading = true;
         self.search_failed_query = Some(q.clone());
         self.status = format!("Searching for “{q}”...");
@@ -456,10 +480,14 @@ impl OopyloApp {
                     } else {
                         format!("{} songs", deduped.len())
                     };
+                    if let Some(q) = self.pending_query.take() {
+                        self.last_search = Some((q, deduped.clone()));
+                    }
                     self.results = deduped;
                 }
                 Event::Failed(msg) => {
                     self.loading = false;
+                    self.pending_query = None;
                     if self.transport.state == Transport::Loading {
                         self.transport.state = Transport::Idle;
                     }
@@ -541,10 +569,25 @@ impl OopyloApp {
                     if width > 0 && height > 0 && rgba.len() >= (width * height * 4) as usize {
                         let id = ctx.add_image(width, height, rgba);
                         self.artwork.insert(video_id, id);
-                    } else {
-                        // Failed fetch: allow a later retry this session
-                        // instead of pinning a placeholder forever.
+                    } else if self.artwork_retried.insert(video_id.clone()) {
+                        // One retry for a transient failure; more would
+                        // re-request every frame on a permanent one.
                         self.artwork_requested.remove(&video_id);
+                    }
+                }
+                Event::HeroArtwork {
+                    video_id,
+                    width,
+                    height,
+                    rgba,
+                } => {
+                    if width > 0 && height > 0 && rgba.len() >= (width * height * 4) as usize {
+                        let id = ctx.add_image(width, height, rgba);
+                        // Keep exactly one hero image alive.
+                        if let Some((_, old)) = self.hero_art.take() {
+                            ctx.remove_image(old);
+                        }
+                        self.hero_art = Some((video_id, id));
                     }
                 }
                 Event::LyricsReady { video_id, data } => {
@@ -629,6 +672,26 @@ impl OopyloApp {
                 }
             }
         }
+        // High-res art for the one big view (Now Playing / lyrics art).
+        if let Some(cur) = &self.current_track {
+            if cur.artwork.is_some()
+                && self.hero_requested.as_deref() != Some(cur.video_id.as_str())
+            {
+                self.hero_requested = Some(cur.video_id.clone());
+                let _ = self.provider.cmd.send(Command::HeroArtwork(cur.clone()));
+            }
+        }
+    }
+
+    /// Best available artwork for a track: the hero image for the current
+    /// one, else the 96px row art. Used by the big views only.
+    pub(crate) fn hero_or_art(&self, video_id: &str) -> Option<ImageId> {
+        if let Some((id, img)) = &self.hero_art {
+            if id == video_id {
+                return Some(*img);
+            }
+        }
+        self.artwork.get(video_id).copied()
     }
 }
 
@@ -855,13 +918,52 @@ impl App for OopyloApp {
         let full_bottom = screen.max.y - player_y + 10.0;
         let bottom = 10.0 + (full_bottom - 10.0) * capsule_t;
         // The player fills the content column to the right of the sidebar
-        // and slides down/out as immersive mode (or the rail player) engages.
-        let player_rect = rect(
+        // and slides down/out as immersive mode engages. When the sidebar
+        // settles into the rail, the capsule instead morphs (same spring
+        // as the sidebar width, so the two moves are one gesture) into the
+        // vertical player's zone at the rail's bottom: its contents fade
+        // out mid-flight and the rail player takes over on arrival.
+        let home_rect = rect(
             main_x,
-            player_y + (1.0 - capsule_t) * (player_h + 24.0),
+            player_y + (1.0 - player_t) * (player_h + 24.0),
             main_w,
             player_h,
         );
+        let morph_t = if rail_settled {
+            (1.0 - rail_openness).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let morph_e = morph_t * morph_t * (3.0 - 2.0 * morph_t);
+        let bar_fade = if rail_settled {
+            let f = ((morph_e - 0.10) / 0.45).clamp(0.0, 1.0);
+            1.0 - f * f * (3.0 - 2.0 * f)
+        } else {
+            1.0
+        };
+        let player_rect = if morph_e > 0.0 {
+            // Rail player zone: panel content box (14pt panel padding
+            // inside the 8pt window margin) at the settled rail width.
+            let zone_w = rail_w - 28.0;
+            let zone_bottom = screen.max.y - 8.0 - 14.0;
+            let rail_rect = Rect {
+                min: vec2(8.0 + 14.0, zone_bottom - crate::sidebar::RAIL_PLAYER_H),
+                max: vec2(8.0 + 14.0 + zone_w, zone_bottom),
+            };
+            let lerp = |a: f32, b: f32| a + (b - a) * morph_e;
+            Rect {
+                min: vec2(
+                    lerp(home_rect.min.x, rail_rect.min.x),
+                    lerp(home_rect.min.y, rail_rect.min.y),
+                ),
+                max: vec2(
+                    lerp(home_rect.max.x, rail_rect.max.x),
+                    lerp(home_rect.max.y, rail_rect.max.y),
+                ),
+            }
+        } else {
+            home_rect
+        };
         if std::env::var_os("OOPLYLO_DEBUG_LAYOUT").is_some()
             && (screen.max.x, screen.max.y) != self.last_screen
         {
@@ -900,7 +1002,7 @@ impl App for OopyloApp {
         // gaps beside it; panels paint over it).
         if self.folder == F_LYRICS && self.settings.appearance.show_art_backdrop {
             if let Some(cur) = &self.current_track {
-                if let Some(id) = self.artwork.get(&cur.video_id).copied() {
+                if let Some(id) = self.hero_or_art(&cur.video_id) {
                     // Background order: below the Content page layer
                     // regardless of creation order (same-order layers
                     // stack by creation, which would blur the text).
@@ -1293,12 +1395,21 @@ impl App for OopyloApp {
                         &mut sidebar_toggle,
                         |_| {},
                     );
-                    // Narrow window or collapsed sidebar: the sidebar field
-                    // is not reachable, so the page carries its own.
-                    if screen.width() <= 820.0 || !self.sidebar_open {
+                    // Narrow window, collapsed sidebar, or compact rail: the
+                    // sidebar field is not reachable, so the page carries
+                    // its own (compact_player covers the dragged-to-rail
+                    // case on a wide window, which the width check misses).
+                    let page_search =
+                        screen.width() <= 820.0 || !self.sidebar_open || self.compact_player;
+                    if page_search {
                         ui.horizontal(|ui| {
                             let w = (ui.available_width().min(420.0) - 84.0).max(120.0);
                             let r = ui.add(TextEdit::new(&mut self.query).hint("Search").width(w));
+                            // Same captures as the sidebar field so recent-
+                            // search suggestions and Ctrl+F/'/' focus work.
+                            self.search_rect = Some(r.rect);
+                            self.search_id = Some(r.id);
+                            self.search_focused = r.focused;
                             if r.focused {
                                 self.text_focus = true;
                             }
@@ -2083,8 +2194,8 @@ impl App for OopyloApp {
             );
         }
 
-        if capsule_t > 0.01 {
-            self.draw_player_bar(ctx, player_rect);
+        if capsule_t > 0.01 && morph_e < 0.92 {
+            self.draw_player_bar(ctx, player_rect, bar_fade);
         }
 
         // Keyboard shortcuts, checked after widgets: focused widgets

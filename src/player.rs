@@ -29,7 +29,7 @@ impl OopyloApp {
     /// Secondary buttons drop out as the capsule narrows; the transport
     /// never does. Volume opens a popover (slider + mute); the ellipsis
     /// holds the sleep timer.
-    pub(crate) fn draw_player_bar(&mut self, ctx: &mut Context, player_rect: Rect) {
+    pub(crate) fn draw_player_bar(&mut self, ctx: &mut Context, player_rect: Rect, fade: f32) {
         let pal = self.palette();
         let motion = self.motion();
         let cur_title = self
@@ -131,6 +131,9 @@ impl OopyloApp {
             .corner(Corner::Radius(theme::RADIUS_18))
             .padding(8.0)
             .show(ctx, |ui| {
+                // Content fade for the capsule→rail morph (the panel shell
+                // itself travels; only its contents dissolve mid-flight).
+                ui.opacity = fade.clamp(0.0, 1.0);
                 ui.spacing = 0.0;
                 ui.horizontal(|ui| {
                     // Left: artwork + title stack (title hidden when tiny).

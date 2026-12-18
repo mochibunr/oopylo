@@ -174,46 +174,36 @@ pub(crate) fn draw_shuffle_glyph(p: &mut Painter<'_>, center: Vec2, size: f32, c
     seg(p, (20.0, 7.0), (17.2, 9.4));
 }
 
-/// Repeat glyph: a rounded loop with arrowheads on the top (right) and
-/// bottom (left) edges, like the standard repeat icon.
+/// Repeat glyph: a rounded loop with a right-pointing arrowhead on the top
+/// edge and a left-pointing one on the bottom, like the standard repeat
+/// icon. Drawn with straight segments (same technique as the shuffle
+/// glyph): arcs at 15-18px merge into a blob, lines stay crisp.
 pub(crate) fn draw_repeat_glyph(p: &mut Painter<'_>, center: Vec2, size: f32, color: Color) {
     let u = size / 24.0;
-    let w = (size * 0.12).max(1.4);
-    let half_w = 8.0 * u;
-    let r = 5.0 * u;
-    let y0 = center.y - r;
-    let y1 = center.y + r;
-    let x0 = center.x - half_w;
-    let x1 = center.x + half_w;
-    // Right and left half-circle ends of the loop.
-    p.arc(
-        vec2(x1 - r, center.y),
-        r,
-        w,
-        -std::f32::consts::FRAC_PI_2,
-        std::f32::consts::PI,
-        color,
-        color,
-    );
-    p.arc(
-        vec2(x0 + r, center.y),
-        r,
-        w,
-        std::f32::consts::FRAC_PI_2,
-        std::f32::consts::PI,
-        color,
-        color,
-    );
-    // Top edge with a right-pointing arrow.
-    let top_tip = vec2(x1 - r - 2.0 * u, y0);
-    p.line(vec2(x0 + r, y0), top_tip, w, color);
-    p.line(top_tip, vec2(top_tip.x - 2.4 * u, y0 - 2.2 * u), w, color);
-    p.line(top_tip, vec2(top_tip.x - 2.4 * u, y0 + 2.2 * u), w, color);
-    // Bottom edge with a left-pointing arrow.
-    let bot_tip = vec2(x0 + r + 2.0 * u, y1);
-    p.line(vec2(x1 - r, y1), bot_tip, w, color);
-    p.line(bot_tip, vec2(bot_tip.x + 2.4 * u, y1 - 2.2 * u), w, color);
-    p.line(bot_tip, vec2(bot_tip.x + 2.4 * u, y1 + 2.2 * u), w, color);
+    let w = (size * 0.10).max(1.3);
+    let x0 = center.x - 8.0 * u;
+    let x1 = center.x + 8.0 * u;
+    let y0 = center.y - 5.0 * u;
+    let y1 = center.y + 5.0 * u;
+    let c = 2.0 * u; // corner size
+    let seg = |p: &mut Painter<'_>, a: (f32, f32), b: (f32, f32)| {
+        p.line(vec2(a.0, a.1), vec2(b.0, b.1), w, color);
+    };
+    seg(p, (x0 + c, y0), (x1 - c, y0)); // top
+    seg(p, (x1 - c, y0), (x1, y0)); // top-right corner
+    seg(p, (x1, y0), (x1, y1)); // right
+    seg(p, (x1, y1), (x1 - c, y1)); // bottom-right corner
+    seg(p, (x1 - c, y1), (x0 + c, y1)); // bottom
+    seg(p, (x0 + c, y1), (x0, y1)); // bottom-left corner
+    seg(p, (x0, y1), (x0, y0)); // left
+    seg(p, (x0, y0), (x0 + c, y0)); // top-left corner
+                                    // Arrowheads: right-pointing on top, left-pointing on the bottom.
+    let ah = 2.1 * u;
+    let al = 2.3 * u;
+    seg(p, (x1 - c, y0), (x1 - c - al, y0 - ah));
+    seg(p, (x1 - c, y0), (x1 - c - al, y0 + ah));
+    seg(p, (x0 + c, y1), (x0 + c + al, y1 - ah));
+    seg(p, (x0 + c, y1), (x0 + c + al, y1 + ah));
 }
 
 /// Heart action used in rows and the player bar: red filled = favorite,

@@ -23,7 +23,11 @@ pub enum Command {
     /// Download the track into the downloads dir (+ its lyrics as .lrc).
     DownloadTrack(TrackItem),
     Artwork(TrackItem),
+    /// High-resolution artwork for the big views (Now Playing, lyrics).
+    HeroArtwork(TrackItem),
     Lyrics(TrackItem),
+    /// Warm the stream-URL cache for a likely next track (no audio work).
+    Prefetch(TrackItem),
 }
 
 pub enum Event {
@@ -47,6 +51,12 @@ pub enum Event {
         total: Option<u64>,
     },
     Artwork {
+        video_id: String,
+        width: u32,
+        height: u32,
+        rgba: Vec<u8>,
+    },
+    HeroArtwork {
         video_id: String,
         width: u32,
         height: u32,
@@ -162,7 +172,34 @@ fn enforce_cache_cap(cache_dir: &Path, keep: &Path) {
     }
 }
 
-async fn resolve_stream_url(yt: &Innertube, track: &TrackItem) -> Result<String, String> {
+/// Resolved stream URLs per video id, with their expiry (unix seconds).
+/// Signed URLs are valid for hours, so a replay or a prefetched next track
+/// skips the extra network round trip before the first byte.
+type UrlCache = Arc<std::sync::Mutex<std::collections::HashMap<String, (String, u64)>>>;
+
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+async fn resolve_stream_url(
+    yt: &Innertube,
+    track: &TrackItem,
+    cache: &UrlCache,
+) -> Result<String, String> {
+    let now = now_secs();
+    if let Ok(mut c) = cache.lock() {
+        match c.get(&track.video_id) {
+            // A minute of margin: never hand out a URL about to expire.
+            Some((url, expires)) if *expires > now + 60 => return Ok(url.clone()),
+            Some(_) => {
+                c.remove(&track.video_id);
+            }
+            None => {}
+        }
+    }
     // Generic player URL (not the YTMUSIC-client one): Spike C showed
     // ranges beyond 1 MiB return 403 on the music-client URL.
     let started = Instant::now();
@@ -170,6 +207,12 @@ async fn resolve_stream_url(yt: &Innertube, track: &TrackItem) -> Result<String,
         .get_stream_url(&track.video_id, &audio_filter())
         .await
         .map_err(|e| format!("stream resolve: {e}"))?;
+    if let Ok(mut c) = cache.lock() {
+        c.insert(
+            track.video_id.clone(),
+            (url.clone(), url_expiry(&url).unwrap_or(now + 3600)),
+        );
+    }
     logging::audio(format!(
         "resolved stream URL in {} ms",
         started.elapsed().as_millis()
@@ -205,7 +248,13 @@ fn stream_client() -> reqwest::Client {
 /// runtime, never on the audio thread. Retries a bounded number of times,
 /// re-resolves the URL on 401/403/410, and reports the final failure into
 /// the buffer so the UI can recover and resume.
-async fn fetch_stream(yt: Innertube, track: TrackItem, buffer: Arc<StreamBuffer>, mut url: String) {
+async fn fetch_stream(
+    yt: Innertube,
+    track: TrackItem,
+    buffer: Arc<StreamBuffer>,
+    mut url: String,
+    url_cache: UrlCache,
+) {
     let mut fetcher = match Fetcher::open(&buffer) {
         Ok(f) => f,
         Err(e) => {
@@ -269,7 +318,11 @@ async fn fetch_stream(yt: Innertube, track: TrackItem, buffer: Arc<StreamBuffer>
                     }
                     if matches!(status.as_u16(), 401 | 403 | 410) {
                         fetcher.set_reconnecting();
-                        match resolve_stream_url(&yt, &track).await {
+                        // Drop the stale entry so the re-resolve really hits the network.
+                        if let Ok(mut c) = url_cache.lock() {
+                            c.remove(&track.video_id);
+                        }
+                        match resolve_stream_url(&yt, &track, &url_cache).await {
                             Ok(fresh) => {
                                 url = fresh;
                                 fetcher.set_filling();
@@ -332,6 +385,7 @@ async fn download_track(
     track: &TrackItem,
     cache_dir: &Path,
     ev: &UnboundedSender<Event>,
+    url_cache: &UrlCache,
 ) -> Result<PathBuf, String> {
     let file = cache_dir.join(format!("{}.mp4", sanitize(&track.video_id)));
     if let Ok(meta) = std::fs::metadata(&file) {
@@ -345,7 +399,7 @@ async fn download_track(
 
     let mut last_err = String::new();
     for _attempt in 0..2 {
-        let url = resolve_stream_url(yt, track).await?;
+        let url = resolve_stream_url(yt, track, url_cache).await?;
         let mut out = std::fs::File::create(&part).map_err(|e| format!("cache file: {e}"))?;
         use std::io::Write;
         let mut offset: u64 = 0;
@@ -432,8 +486,9 @@ async fn download_track(
     Err(format!("stream download failed: {last_err}"))
 }
 
-/// Download + decode + downscale a thumbnail to 96x96 RGBA. None on any failure.
-async fn fetch_artwork(yt: &Innertube, url: &str) -> Option<(u32, u32, Vec<u8>)> {
+/// Download + decode + downscale a thumbnail to `size`x`size` RGBA. None
+/// on any failure.
+async fn fetch_artwork(yt: &Innertube, url: &str, size: u32) -> Option<(u32, u32, Vec<u8>)> {
     let resp = yt.session.http_client.get(url).send().await.ok()?;
     if !resp.status().is_success() {
         return None;
@@ -444,10 +499,33 @@ async fn fetch_artwork(yt: &Innertube, url: &str) -> Option<(u32, u32, Vec<u8>)>
         .ok()?
         .decode()
         .ok()?;
-    let img = img.resize_exact(96, 96, image::imageops::FilterType::Triangle);
+    let img = img.resize_exact(size, size, image::imageops::FilterType::Triangle);
     let rgba = img.to_rgba8();
     let (w, h) = (rgba.width(), rgba.height());
     Some((w, h, rgba.into_raw()))
+}
+
+/// Rewrite a thumbnail URL's trailing size spec (`=w120-h120-l90-rj`) to a
+/// large one. Best effort: URLs without a recognizable spec are unchanged
+/// (the CDN then serves its default, still better than the 96px row art).
+fn hi_res_thumbnail(url: &str) -> String {
+    let Some(eq) = url.rfind('=') else {
+        return url.to_string();
+    };
+    let spec = &url[eq + 1..];
+    let mut parts = spec.split('-');
+    let (Some(w), Some(h)) = (parts.next(), parts.next()) else {
+        return url.to_string();
+    };
+    if !w.starts_with('w') || !h.starts_with('h') {
+        return url.to_string();
+    }
+    let mut out = format!("{}=w544-h544", &url[..eq]);
+    for rest in parts {
+        out.push('-');
+        out.push_str(rest);
+    }
+    out
 }
 
 #[derive(serde::Deserialize)]
@@ -656,11 +734,13 @@ pub fn spawn(cache_dir: PathBuf, downloads_dir: PathBuf) -> ProviderHandle {
             };
             // Every command runs as its own task: a slow artwork fetch or
             // download never blocks a click-to-play behind it.
+            let url_cache: UrlCache = Arc::new(std::sync::Mutex::new(Default::default()));
             while let Some(cmd) = cmd_rx.recv().await {
                 let yt = yt.clone();
                 let ev = ev_tx.clone();
                 let cache = cache_dir.clone();
                 let downloads = downloads_dir.clone();
+                let url_cache = Arc::clone(&url_cache);
                 tokio::spawn(async move {
                     match cmd {
                         Command::Search(query) => {
@@ -697,53 +777,85 @@ pub fn spawn(cache_dir: PathBuf, downloads_dir: PathBuf) -> ProviderHandle {
                                 }
                             }
                         }
-                        Command::OpenStream(track) => match resolve_stream_url(&yt, &track).await {
-                            Ok(url) => {
-                                let spool =
-                                    cache.join(format!("{}.stream", sanitize(&track.video_id)));
-                                match StreamBuffer::create(spool) {
-                                    Ok(buffer) => {
-                                        let _ = ev.send(Event::StreamOpened {
-                                            video_id: track.video_id.clone(),
-                                            buffer: buffer.clone(),
-                                        });
-                                        let yt2 = yt.clone();
-                                        let track2 = track.clone();
-                                        tokio::spawn(async move {
-                                            fetch_stream(yt2, track2, buffer, url).await
-                                        });
-                                    }
-                                    Err(e) => {
-                                        let _ = ev.send(Event::TrackFailed {
-                                            video_id: track.video_id.clone(),
-                                            message: format!("stream buffer: {e}"),
-                                        });
-                                    }
+                        Command::OpenStream(track) => {
+                            // A fully cached track plays from disk instantly:
+                            // no URL resolve, no stream, no first-byte wait.
+                            let cached = cache.join(format!("{}.mp4", sanitize(&track.video_id)));
+                            if let Ok(meta) = std::fs::metadata(&cached) {
+                                if meta.len() > 1024 {
+                                    let _ = ev.send(Event::TrackReady {
+                                        video_id: track.video_id.clone(),
+                                        path: cached,
+                                    });
+                                    return;
                                 }
                             }
-                            Err(message) => {
-                                let _ = ev.send(Event::TrackFailed {
-                                    video_id: track.video_id.clone(),
-                                    message,
-                                });
+                            match resolve_stream_url(&yt, &track, &url_cache).await {
+                                Ok(url) => {
+                                    let spool =
+                                        cache.join(format!("{}.stream", sanitize(&track.video_id)));
+                                    match StreamBuffer::create(spool) {
+                                        Ok(buffer) => {
+                                            // Start fetching BEFORE telling the
+                                            // UI, then wait until the decoder
+                                            // header is local: constructing
+                                            // the decoder on the event loop
+                                            // froze the app until first bytes.
+                                            let yt2 = yt.clone();
+                                            let track2 = track.clone();
+                                            let b2 = buffer.clone();
+                                            let url2 = url.clone();
+                                            let uc = Arc::clone(&url_cache);
+                                            tokio::spawn(async move {
+                                                fetch_stream(yt2, track2, b2, url2, uc).await
+                                            });
+                                            let b3 = buffer.clone();
+                                            let _ = tokio::task::spawn_blocking(move || {
+                                                b3.wait_prefetched(
+                                                    192 * 1024,
+                                                    Duration::from_secs(8),
+                                                )
+                                            })
+                                            .await;
+                                            let _ = ev.send(Event::StreamOpened {
+                                                video_id: track.video_id.clone(),
+                                                buffer,
+                                            });
+                                        }
+                                        Err(e) => {
+                                            let _ = ev.send(Event::TrackFailed {
+                                                video_id: track.video_id.clone(),
+                                                message: format!("stream buffer: {e}"),
+                                            });
+                                        }
+                                    }
+                                }
+                                Err(message) => {
+                                    let _ = ev.send(Event::TrackFailed {
+                                        video_id: track.video_id.clone(),
+                                        message,
+                                    });
+                                }
                             }
-                        },
+                        }
                         Command::LoadDownload(track) => {
-                            let event = match download_track(&yt, &track, &cache, &ev).await {
-                                Ok(path) => Event::TrackReady {
-                                    video_id: track.video_id.clone(),
-                                    path,
-                                },
-                                Err(message) => Event::TrackFailed {
-                                    video_id: track.video_id.clone(),
-                                    message,
-                                },
-                            };
+                            let event =
+                                match download_track(&yt, &track, &cache, &ev, &url_cache).await {
+                                    Ok(path) => Event::TrackReady {
+                                        video_id: track.video_id.clone(),
+                                        path,
+                                    },
+                                    Err(message) => Event::TrackFailed {
+                                        video_id: track.video_id.clone(),
+                                        message,
+                                    },
+                                };
                             let _ = ev.send(event);
                         }
                         Command::DownloadTrack(track) => {
                             let result = async {
-                                let cached = download_track(&yt, &track, &cache, &ev).await?;
+                                let cached =
+                                    download_track(&yt, &track, &cache, &ev, &url_cache).await?;
                                 std::fs::create_dir_all(&downloads)
                                     .map_err(|e| format!("downloads dir: {e}"))?;
                                 let file_name = format!("{}.mp4", sanitize(&track.video_id));
@@ -793,9 +905,28 @@ pub fn spawn(cache_dir: PathBuf, downloads_dir: PathBuf) -> ProviderHandle {
                             if let Some(url) = track.artwork.clone() {
                                 // Always reply (width 0 = failure) so the
                                 // UI pending counter cannot hang.
-                                let (w, h, rgba) =
-                                    fetch_artwork(&yt, &url).await.unwrap_or((0, 0, Vec::new()));
+                                let (w, h, rgba) = fetch_artwork(&yt, &url, 96).await.unwrap_or((
+                                    0,
+                                    0,
+                                    Vec::new(),
+                                ));
                                 let _ = ev.send(Event::Artwork {
+                                    video_id: track.video_id.clone(),
+                                    width: w,
+                                    height: h,
+                                    rgba,
+                                });
+                            }
+                        }
+                        Command::HeroArtwork(track) => {
+                            if let Some(url) = track.artwork.clone() {
+                                let big = hi_res_thumbnail(&url);
+                                let (w, h, rgba) = fetch_artwork(&yt, &big, 512).await.unwrap_or((
+                                    0,
+                                    0,
+                                    Vec::new(),
+                                ));
+                                let _ = ev.send(Event::HeroArtwork {
                                     video_id: track.video_id.clone(),
                                     width: w,
                                     height: h,
@@ -809,6 +940,11 @@ pub fn spawn(cache_dir: PathBuf, downloads_dir: PathBuf) -> ProviderHandle {
                                 video_id: track.video_id.clone(),
                                 data,
                             });
+                        }
+                        Command::Prefetch(track) => {
+                            // Warm the URL cache for the likely next track;
+                            // a failure is silent (the real open retries).
+                            let _ = resolve_stream_url(&yt, &track, &url_cache).await;
                         }
                     }
                 });

@@ -231,6 +231,10 @@ impl OopyloApp {
                     act_prev = true;
                 }
             });
+            // Balance the row: two items sit left of play, three right of it,
+            // so without an equal-width invisible item the play button lands
+            // 18pt left of the row's center.
+            ui.allocate_response(vec2(30.0, 30.0), Sense::Hover);
             ui.add_enabled(has_current, |ui| {
                 let r = plain_icon_button(
                     ui,
@@ -381,7 +385,7 @@ impl OopyloApp {
         );
         {
             let mut p = ui.painter();
-            match self.artwork.get(&cur.video_id).copied() {
+            match self.hero_or_art(&cur.video_id) {
                 Some(id) => {
                     p.shadow(
                         art_rect,
