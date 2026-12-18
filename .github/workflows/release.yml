@@ -1,0 +1,66 @@
+name: Build and release
+
+# Builds the app on every push to master (and on version tags / manual runs)
+# and publishes target/release/oopylo.exe to a GitHub Release whose notes are
+# the HEAD commit message, verbatim.
+
+on:
+  push:
+    branches: [master]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust (stable)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+
+      - name: Test
+        run: cargo test -- --test-threads=1
+
+      - name: Build (release)
+        run: cargo build --release
+
+      - name: Publish GitHub Release (notes = commit message)
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+
+          # Release tag: the pushed tag itself on tag builds, otherwise a
+          # dated tag from the HEAD commit (v0.1.0-20261218-a1b2c3d style,
+          # with the Cargo version prefix).
+          if [ "${GITHUB_REF_TYPE:-}" = "tag" ]; then
+            TAG="${GITHUB_REF_NAME}"
+          else
+            VERSION="$(grep -m1 '^version' Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')"
+            SHORT_SHA="$(git rev-parse --short=7 HEAD)"
+            TAG="v${VERSION}-$(date +%Y%m%d)-${SHORT_SHA}"
+          fi
+
+          # Release notes follow the commit message exactly.
+          git log -1 --pretty=%B HEAD > RELEASE_NOTES.md
+          cat RELEASE_NOTES.md
+
+          ASSET="target/release/oopylo.exe"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            # Re-run of the same commit: replace the binary, refresh notes.
+            gh release upload "$TAG" "$ASSET" --clobber
+            gh release edit "$TAG" --notes-file RELEASE_NOTES.md
+          else
+            gh release create "$TAG" "$ASSET" \
+              --title "$TAG" \
+              --notes-file RELEASE_NOTES.md
+          fi
