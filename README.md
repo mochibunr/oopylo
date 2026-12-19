@@ -14,7 +14,6 @@
   <img src="https://img.shields.io/badge/Windows%20%7C%20Linux-native%20window-4f8dd9?style=flat-square" alt="Windows and Linux">
   <img src="https://img.shields.io/badge/UI-rust--glass%200.4-8250df?style=flat-square" alt="rust-glass 0.4">
   <img src="https://img.shields.io/badge/license-MIT-green?style=flat-square" alt="MIT License">
-  <img src="https://img.shields.io/badge/status-personal%20use%20only-6e7781?style=flat-square" alt="Personal use only">
 </p>
 
 <p align="center">
@@ -140,7 +139,7 @@ installers.
 
 This client's source code is MIT licensed (see `LICENSE`). That license
 covers the code only — not the unofficial YouTube source or any audio.
-Personal use with your own account/network. The unofficial YouTube source is
+Use your own account and network. The unofficial YouTube source is
 not endorsed by Google, can break at any time, and is isolated behind
-`src/provider.rs` for swapping. Do not redistribute audio or release publicly
-without legal review. See `PLAN.md` section 2.
+`src/provider.rs` for swapping. Do not redistribute audio. See `PLAN.md`
+section 2.

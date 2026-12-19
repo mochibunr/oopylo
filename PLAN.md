@@ -11,7 +11,7 @@
 | 1 | Platform | **Windows + Linux (Arch Linux especially)** (DEC-0003) | One Rust codebase, two targets from Phase 0; Linux is Vulkan per rust-glass docs, driver/session variance is a spike item. |
 | 2 | Music source (v1) | **Unofficial YouTube access — best working path chosen by Phase 0 spike criteria** (DEC-0003), behind a provider-adapter interface | Catalog is proven; the exact Rust access path is not — the spike picks it on working criteria, the adapter contains breakage. |
 | 3 | Stack (v1) | **Rust + rust-glass 0.4.0 for UI (decided, DEC-0002)** | Single native process, no web stack; cost: audio/network/SQLite crates are not provided by rust-glass and must be spiked (section 2). |
-| 4 | Audience | **Personal use only** (DEC-0003) | Avoids public-release access and legal gates below. |
+| 4 | Audience | **Single-user app** (DEC-0003) | Avoids public-release access and legal gates below. |
 | 5 | Spotify | Deferred, optional BYO adapter later (agent default) | Spotify access is tiered (see section 2); do not found v1 on it. |
 
 Platform, source direction, stack, and audience are decided (DEC-0002/DEC-0003). Remaining scope choices are the agent defaults in section 10 item 4 unless you change them.
@@ -24,7 +24,7 @@ Platform, source direction, stack, and audience are decided (DEC-0002/DEC-0003).
 - **Provider + audio path proven on Windows (2026-12-17 spikes in `spikes/`, DEC-0004):** `innertube-rs` 0.14.1 anonymous YouTube Music search/lyrics/stream worked; audio-only **mp4 via the generic `get_stream_url`** ranged-downloaded fully (206 responses) and decoded in Rodio/Symphonia (22,839,296 samples for a 4:19 track). The YTMUSIC-client URL (`get_music_stream_url`) returned 403 for ranges beyond the first 1 MiB — do not use it for ranged playback. The default container choice returned WebM, and Rodio's Symphonia bundle showed no Opus decoder — prefer mp4.
 - **Unverified until spiked:** rust-glass 0.4.0 on our Windows and Arch Linux machines/GPU/drivers (upstream documents Windows tested by hand on Vulkan/DirectX 12 and Linux on Vulkan in CI, requiring Rust 1.90+ — see [0.4.0 crate page](https://docs.rs/crate/rust-glass/0.4.0)), a Rust audio backend meeting section 3 on both OSes (codecs, seek/range, media keys, no UI stalls), scrolling long track lists in immediate mode, and the Rust provider-access path above. Phase 0 gates on each.
 - **Windows DPI/layout finding (corrected 2026-12-17, DEC-0006):** `ctx.screen` is in points (winit inner 1375x900 @1.25 -> screen 1100x720; maximized 1536x792.8). Pre-manifest startup cropping was winit scale 1.0; the embedded PerMonitorV2 manifest (`app.manifest` via `build.rs`/rc.exe) plus runtime awareness fix it. Layout directly in screen points — an earlier `screen/ppp` workaround was based on DPI-virtualized screenshot coordinates from an unaware capture process and has been removed.
-- **Legal/ToS risk is real for unofficial audio extraction and any public release.** This plan assumes personal use with the user's own account, no redistribution of audio, and a legal review gate before any public release. It does not design around circumventing DRM or paywalls.
+- **Legal/ToS risk is real for unofficial audio extraction and any public release.** This plan assumes use with your own account, no redistribution of audio, and a legal review gate before any public release. It does not design around circumventing DRM or paywalls.
 
 ## 3. Goal and MVP definition of done
 
@@ -45,7 +45,7 @@ Explicitly **not** v1: cloud accounts/sync, podcasts, recommendations/radio, pro
 ## 4. Phases (estimates are dev-time ranges, not calendar promises)
 
 ### Phase 0 — Decisions and spikes (gate before real build)
-- [x] User decisions recorded in section 10 (DEC-0003): Windows + Arch Linux, unofficial YouTube chosen by spike criteria, personal use, remaining scope = plan defaults.
+- [x] User decisions recorded in section 10 (DEC-0003): Windows + Arch Linux, unofficial YouTube chosen by spike criteria, single-user scope, remaining scope = plan defaults.
 - [~] Spike A (rust-glass on Windows + Arch Linux): **Windows PASS 2026-12-17** (build + headless GPU test + GUI launch); Arch result pending user run (`spikes/ARCH-RESULTS.md`). pinned `rust-glass 0.4.0` builds and runs on both OSes in this setup (Windows Vulkan/DirectX 12 documented tested by hand; Linux Vulkan in upstream CI); `App::update` skeleton with sidebar, search text input, long scrolling track list, and player bar on each; headless screenshot/scripted-input test works. Record GPU/driver and, on Arch, display session (X11/Wayland). Pass/fail per OS.
 - [~] Spike B (Rust audio backend — rodio 0.23): **local-file PASS on Windows 2026-12-17** (device/position/pause/volume/seek/stop); remote-range streaming-to-device and OS media keys remain Phase 2 items. candidate crate(s) play local + remote audio with codec support, seek/range behavior, background playback, media-key/media-session handling on Windows and Arch Linux, and **no stalls in the UI update path**. Pass/fail recorded.
 - [x] Spike C (provider in Rust — innertube-rs 0.14.1): **PASS anonymous on Windows 2026-12-17** (search songs/albums/artists/playlists, lyrics, generic mp4 stream full ranged download + decode; music-client URL 403 beyond 1 MiB — use generic URL). Authenticated library ops untested (not needed for v1 local playlists). search, album, playlist, lyrics, and stream resolution against the chosen source from Rust (candidates scored on: search/album/playlist/lyrics/stream resolution all working, auth needs, failure behavior, maintenance activity; native Rust client vs sidecar vs other decided here and recorded in DECISIONS) with **your own** account/credentials; record exactly which operations work unauthenticated, which need a Google account, and failure modes. No credential harvesting; prefer OAuth where the source supports it.
@@ -88,7 +88,7 @@ Explicitly **not** v1: cloud accounts/sync, podcasts, recommendations/radio, pro
 
 ### Phase 6 — Post-MVP (only on approval, each is its own plan)
 - Android app reusing provider/player/service logic; UI shell is a new decision gate (rust-glass mobile support is unverified — check current docs before promising reuse).
-- Spotify adapter: BYO Client ID under Personal tier (≤5 users) for personal use; Business tier only if a registered business + KYB path is deliberately chosen.
+- Spotify adapter: BYO Client ID under Spotify's Personal tier (≤5 users); Business tier only if a registered business + KYB path is deliberately chosen.
 - Provider sync (likes/playlists mutations), offline download manager, radio/recommendations.
 
 ## 5. Proposed architecture
@@ -144,12 +144,12 @@ Rules: the UI update path must not block on I/O (background work returns results
 | Python-only provider library (`ytmusicapi`) | No direct Rust access path | Spike C decides native client vs sidecar vs other; recorded in DECISIONS before Phase 2 |
 | Immediate-mode UI complexity (long lists, async results) | Jank, lost state, stale results | Spike A long-list/input checks; UI never blocks on I/O; headless tests for state behaviors |
 | Unofficial source or innertube-rs (0.14.x) changes/breaks | Playback/search stops | Adapter isolation, parser fixtures, fast-patch path; pin crate version, upgrade deliberately |
-| Account/ToS exposure | Account restriction; legal exposure if public | Personal use, own account, no redistribution, legal gate before any public release |
+| Account/ToS exposure | Account restriction; legal exposure if public | Own account, no redistribution, legal gate before any public release |
 | Spotify tier rules shift again | Adapter unusable at target scale | Deferred/optional; recheck live terms at Phase 0 and before starting Phase 6 item |
 | Wrong-match audio | Wrong version/duration plays | Confidence scoring, siblings + manual override, duration penalty |
 | Stream URLs expire | Playback failures | Resolve at play time, re-resolve-once-then-fallback rule |
 | rust-glass Windows DPI mismatch (screen rect vs points) | Layout cropped on fractional-scaling displays | Embedded manifest + layout in screen points; verify visually per display scale/OS |
-| YouTube private-interface/ToS exposure (innertube-rs, audio caching) | Source blocked or app forced to change; distribution risk | Source isolated behind `src/provider.rs` (own TrackItem/Event types; no innertube types leak into UI/playback); personal use only; legal review before any distribution |
+| YouTube private-interface/ToS exposure (innertube-rs, audio caching) | Source blocked or app forced to change; distribution risk | Source isolated behind `src/provider.rs` (own TrackItem/Event types; no innertube types leak into UI/playback); single-user scope; legal review before any distribution |
 | Scope creep (mobile, sync, social) | v1 never ships | Section 3 non-goals; each post-MVP item needs its own approved plan |
 | Packaging friction (Windows signing/antivirus; Arch package route) | Can't install cleanly on a target | Windows portable first; Arch route (PKGBUILD/AUR vs binary) decided in Phase 5; OS signing deferred with costs checked then |
 
@@ -157,7 +157,7 @@ Rules: the UI update path must not block on I/O (background work returns results
 
 1. **Platform:** Windows + Linux, Arch Linux especially. Arch is the committed Linux target for v1; other distros are best-effort, not a promise. Both OSes are in Phase 0 spikes, Phase 1 builds, and the section 8 checklist from the start.
 2. **Source:** unofficial YouTube access — whichever path works best against the Spike C criteria (search/album/playlist/lyrics/stream resolution all working, auth and failure behavior understood, maintained). No library is pre-chosen; the result is recorded as a new DECISIONS entry after Phase 0.
-3. **Audience:** personal use only (own account, no public multi-user release; the legal gate in section 2 still applies).
+3. **Audience:** single user with own account, no public multi-user release (the legal gate in section 2 still applies).
 4. **Must-haves:** agent's choice → planned defaults stand: no local folder import, no provider sync, no downloads manager, no synced lyrics in v1 (plain lyrics only if the provider supplies them; Spotify deferred per section 1).
 
 ## 11. Sources

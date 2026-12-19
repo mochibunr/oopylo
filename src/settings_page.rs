@@ -572,7 +572,7 @@ impl OopyloApp {
                     }
                     ui.space(theme::SPACE_4);
                     ui.caption(
-                        "The YouTube source is unofficial and unaffiliated with Google; for personal use only. It may break at any time.",
+                        "The YouTube source is unofficial and unaffiliated with Google. It may break at any time.",
                     );
 
                     section(ui, &pal, "RESET");
@@ -703,7 +703,7 @@ impl OopyloApp {
         }
         self.library
             .history
-            .sort_by(|a, b| b.played_at.cmp(&a.played_at));
+            .sort_by_key(|h| std::cmp::Reverse(h.played_at));
         self.library.history.truncate(200);
         self.save_library();
         Ok(format!(

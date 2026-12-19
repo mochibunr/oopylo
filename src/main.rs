@@ -1649,7 +1649,7 @@ impl App for OopyloApp {
                             ui,
                             "Find something to listen to",
                             "Search in the sidebar, then click a song to play it.",
-                            Some("Unofficial YouTube source · for personal use."),
+                            Some("Unofficial YouTube source."),
                         );
                     } else {
                         outcome = track_list(
