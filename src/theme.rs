@@ -89,8 +89,8 @@ pub fn type_size(role: TypeRole) -> f32 {
 /// Row height for a density setting.
 pub fn row_height(density: Density) -> f32 {
     match density {
-        Density::Comfortable => 44.0,
-        Density::Compact => 36.0,
+        Density::Comfortable => 52.0,
+        Density::Compact => 34.0,
     }
 }
 
@@ -109,7 +109,7 @@ static ART_BITS: AtomicU32 = AtomicU32::new(0);
 impl Metrics {
     pub fn from(a: &Appearance, scale: f32) -> Self {
         let row_h = row_height(a.density) * scale;
-        let art = (row_h - 12.0).clamp(20.0, 40.0);
+        let art = (row_h - 10.0).clamp(22.0, 42.0);
         Self {
             row_h,
             art,
@@ -217,16 +217,78 @@ pub fn is_dark(mode: ThemeMode, os_dark: bool) -> bool {
     }
 }
 
-pub fn accent_color(a: &Appearance) -> Color {
-    let (r, g, b) = a.accent_rgb();
+pub fn accent_color(a: &Appearance, adaptive: Option<(u8, u8, u8)>) -> Color {
+    let (r, g, b) = if a.adaptive_accent {
+        adaptive.unwrap_or_else(|| a.accent_rgb())
+    } else {
+        a.accent_rgb()
+    };
     rgb(r, g, b)
 }
 
+/// Extract a vibrant, readable accent RGB from RGBA artwork bytes (Echo-style).
+pub fn extract_accent_from_rgba(rgba: &[u8]) -> Option<(u8, u8, u8)> {
+    let pixels = rgba.len() / 4;
+    if pixels == 0 {
+        return None;
+    }
+    let step = (pixels / 2048).max(1);
+    let mut bins = [(0.0f32, 0.0f32, 0.0f32, 0.0f32); 12];
+    for idx in (0..pixels).step_by(step) {
+        let base = idx * 4;
+        if rgba[base + 3] < 200 {
+            continue;
+        }
+        let r = rgba[base] as f32 / 255.0;
+        let g = rgba[base + 1] as f32 / 255.0;
+        let b = rgba[base + 2] as f32 / 255.0;
+        let max = r.max(g).max(b);
+        let min = r.min(g).min(b);
+        let d = max - min;
+        if d < 0.14 || max < 0.18 || min > 0.88 {
+            continue;
+        }
+        let sat = d / max;
+        let hue = if (max - r).abs() < 1e-6 {
+            ((g - b) / d).rem_euclid(6.0)
+        } else if (max - g).abs() < 1e-6 {
+            (b - r) / d + 2.0
+        } else {
+            (r - g) / d + 4.0
+        };
+        let bin = ((hue * 2.0) as usize).min(11);
+        let w = sat * sat;
+        bins[bin].0 += r * w;
+        bins[bin].1 += g * w;
+        bins[bin].2 += b * w;
+        bins[bin].3 += w;
+    }
+    let best = bins
+        .iter()
+        .max_by(|a, b| a.3.partial_cmp(&b.3).unwrap_or(std::cmp::Ordering::Equal))?;
+    if best.3 < 1.0 {
+        return None;
+    }
+    let mut r = best.0 / best.3;
+    let mut g = best.1 / best.3;
+    let mut b = best.2 / best.3;
+    // Clamp perceived brightness so white text on accent stays readable.
+    let luma = 0.299 * r + 0.587 * g + 0.114 * b;
+    let target = luma.clamp(0.38, 0.72);
+    if luma > 0.01 && (luma - target).abs() > 0.01 {
+        let scale = target / luma;
+        r = (r * scale).clamp(0.0, 1.0);
+        g = (g * scale).clamp(0.0, 1.0);
+        b = (b * scale).clamp(0.0, 1.0);
+    }
+    Some(((r * 255.0) as u8, (g * 255.0) as u8, (b * 255.0) as u8))
+}
+
 /// Configure the framework theme from settings (called every frame; cheap).
-pub fn apply(ctx: &mut Context, a: &Appearance, os_dark: bool) {
+pub fn apply(ctx: &mut Context, a: &Appearance, os_dark: bool, adaptive: Option<(u8, u8, u8)>) {
     let dark = is_dark(a.theme, os_dark);
     ctx.theme.dark = dark;
-    ctx.theme.accent = accent_color(a);
+    ctx.theme.accent = accent_color(a, adaptive);
     set_accent(ctx.theme.accent);
     ctx.theme.reduce_motion = a.reduce_motion;
     ctx.theme.reduce_transparency = a.reduce_transparency;
@@ -238,8 +300,8 @@ pub fn apply(ctx: &mut Context, a: &Appearance, os_dark: bool) {
 }
 
 /// The palette for the current frame.
-pub fn palette(a: &Appearance, os_dark: bool) -> Palette {
-    Palette::new(is_dark(a.theme, os_dark), accent_color(a))
+pub fn palette(a: &Appearance, os_dark: bool, adaptive: Option<(u8, u8, u8)>) -> Palette {
+    Palette::new(is_dark(a.theme, os_dark), accent_color(a, adaptive))
 }
 
 /// App background gradient for the current theme.

@@ -162,7 +162,6 @@ impl OopyloApp {
                     self.end_handled_id = None;
                     self.healthy_from = Some(pos);
                     // Respect a pause pressed while reconnecting.
-                    self.transport.apply(TransportEvent::SourceReady);
                     let next = self.transport.apply(TransportEvent::BufferOk);
                     if next == Transport::Paused {
                         self.audio.pause();
@@ -518,9 +517,9 @@ impl OopyloApp {
     }
 
     pub(crate) fn next_track(&mut self, manual: bool) {
-        let Some(cur) = self.current_track.clone() else {
+        if self.current_track.is_none() {
             return;
-        };
+        }
         // Forward through actually-heard history first (unless shuffling).
         if !self.library.shuffle {
             if let Some(c) = self.stack_cursor {
@@ -559,9 +558,25 @@ impl OopyloApp {
             while matches!(self.shuffle_bag.front(), Some(i) if Some(*i) == self.queue_pos) {
                 self.shuffle_bag.pop_front();
             }
-            match self.shuffle_bag.pop_front() {
-                Some(i) => i,
-                None => return,
+            if let Some(i) = self.shuffle_bag.pop_front() {
+                i
+            } else {
+                self.shuffle_bag =
+                    queue::shuffle_bag(self.library.queue.len(), self.queue_pos, rng_seed());
+                self.bag_for_len = self.library.queue.len();
+                while matches!(self.shuffle_bag.front(), Some(i) if Some(*i) == self.queue_pos) {
+                    self.shuffle_bag.pop_front();
+                }
+                match self.shuffle_bag.pop_front() {
+                    Some(i) => i,
+                    None => {
+                        if self.audio.is_empty() {
+                            self.transport.state = Transport::Ended;
+                            self.status = "Queue finished".to_string();
+                        }
+                        return;
+                    }
+                }
             }
         } else {
             match queue::next_index(&self.library.queue, self.queue_pos) {
@@ -581,7 +596,6 @@ impl OopyloApp {
                 }
             }
         };
-        let _ = cur;
         self.queue_pos = Some(idx);
         let track = self.library.queue[idx].clone();
         self.start_track(track, true);
@@ -800,6 +814,7 @@ impl OopyloApp {
                 self.recovery_due = Some(now + delay.as_secs_f64());
             }
             EndAction::Stop => {
+                self.resume.capture(pos);
                 self.transport.apply(TransportEvent::Failed);
                 self.failed_track = self.current_track.clone();
                 self.status = if already {
@@ -929,56 +944,19 @@ impl OopyloApp {
                         || self.lyrics_queue_open)
                 {
                     self.drag_idx = Some(idx);
-                    self.drag_dy = 0.0;
-                    self.drag_centers = self.queue_centers.clone();
                 }
             }
-            RowAction::DragMoved(dy) => {
-                if self.drag_idx.is_some() {
-                    self.drag_dy += dy;
-                }
+            RowAction::DragMoved(_) => {
+                // Handled globally in update() from live pointer position.
             }
             RowAction::DragReleased => {
-                let Some(drag_abs) = self.drag_idx.take() else {
-                    return;
-                };
-                let dy = self.drag_dy;
-                self.drag_dy = 0.0;
-                let orig_center = self
-                    .drag_centers
-                    .iter()
-                    .find(|(qi, _)| *qi == drag_abs)
-                    .map(|(_, c)| *c);
-                let Some(orig_center) = orig_center else {
-                    return;
-                };
-                if drag_abs >= self.library.queue.len() {
-                    return;
-                }
-                let new_center = orig_center + dy;
-                let others: Vec<usize> = self
-                    .drag_centers
-                    .iter()
-                    .filter(|(qi, _)| *qi != drag_abs)
-                    .map(|(qi, _)| *qi)
-                    .collect();
-                let slot = self
-                    .drag_centers
-                    .iter()
-                    .filter(|(qi, c)| *qi != drag_abs && *c < new_center)
-                    .count();
-                let target = if slot >= others.len() {
-                    self.library.queue.len() - 1
-                } else {
-                    let t = others[slot];
-                    if t > drag_abs {
-                        t - 1
-                    } else {
-                        t
+                let pending = self.queue_drag_target();
+                self.drag_idx = None;
+                self.drag_pointer_y = None;
+                if let Some((drag_abs, target)) = pending {
+                    if target != drag_abs {
+                        self.queue_move(drag_abs, target);
                     }
-                };
-                if target != drag_abs {
-                    self.queue_move(drag_abs, target);
                 }
             }
             RowAction::AddToPlaylist(pi) => {
@@ -994,6 +972,42 @@ impl OopyloApp {
                 self.save_library();
             }
         }
+    }
+
+    /// Current `(from_idx, target_idx)` computed live from `drag_pointer_y`
+    /// against the rows rendered on the current frame (`queue_centers`).
+    /// Zero accumulated delta drift, works even after scrolling or leaving the handle.
+    pub(crate) fn queue_drag_target(&self) -> Option<(usize, usize)> {
+        let drag_abs = self.drag_idx?;
+        let pointer_y = self.drag_pointer_y?;
+        if drag_abs >= self.library.queue.len() || self.queue_centers.is_empty() {
+            return None;
+        }
+        let others: Vec<usize> = self
+            .queue_centers
+            .iter()
+            .filter(|(qi, _)| *qi != drag_abs)
+            .map(|(qi, _)| *qi)
+            .collect();
+        if others.is_empty() {
+            return None;
+        }
+        let slot = self
+            .queue_centers
+            .iter()
+            .filter(|(qi, c)| *qi != drag_abs && *c < pointer_y)
+            .count();
+        let target = if slot >= others.len() {
+            self.library.queue.len() - 1
+        } else {
+            let t = others[slot];
+            if t > drag_abs {
+                t - 1
+            } else {
+                t
+            }
+        };
+        Some((drag_abs, target))
     }
 
     pub(crate) fn drain_media(&mut self) {
@@ -1039,6 +1053,10 @@ impl OopyloApp {
                     self.save_library();
                 }
                 crate::media::MediaCmd::Quit => {
+                    self.settings.last_page = self.folder;
+                    self.settings.last_track_id = self.current_id();
+                    self.settings.last_position_secs = self.seek_secs.max(0.0);
+                    self.save_settings();
                     self.save_library();
                     std::process::exit(0);
                 }

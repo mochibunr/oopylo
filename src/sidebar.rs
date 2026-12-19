@@ -403,7 +403,7 @@ impl OopyloApp {
                     });
                     ui.space(6.0);
                     // Title + artist, centered and truncated to the rail.
-                    let max_chars = ((content_w - 4.0) / 6.0).clamp(4.0, 14.0) as usize;
+                    let max_chars = ((content_w - 2.0) / 4.8).clamp(5.0, 14.0) as usize;
                     let title_text = cur
                         .as_ref()
                         .map(|t| truncate(&t.title, max_chars))
@@ -507,6 +507,7 @@ impl OopyloApp {
                     });
                     ui.space(4.0);
                     // Previous / next.
+                    let pair_btn = (content_w / 2.0).floor().clamp(18.0, 28.0);
                     ui.horizontal_centered(|ui| {
                         let tint = |hov: bool, held: bool| {
                             if hov || held {
@@ -517,7 +518,7 @@ impl OopyloApp {
                         };
                         let prev = plain_icon_button(
                             ui,
-                            vec2(28.0, 28.0),
+                            vec2(pair_btn, 28.0),
                             "Previous",
                             |p, c, hov, held| {
                                 p.icon(c, 16.0, Icon::Backward, tint(hov, held));
@@ -527,7 +528,7 @@ impl OopyloApp {
                             vp_prev = true;
                         }
                         let next =
-                            plain_icon_button(ui, vec2(28.0, 28.0), "Next", |p, c, hov, held| {
+                            plain_icon_button(ui, vec2(pair_btn, 28.0), "Next", |p, c, hov, held| {
                                 p.icon(c, 16.0, Icon::Forward, tint(hov, held));
                             });
                         if next.clicked() {
@@ -541,7 +542,7 @@ impl OopyloApp {
                             ui.layout_text("1", &TextStyle::new(8.0).weight(Weight::Semibold));
                         let sh = plain_icon_button(
                             ui,
-                            vec2(28.0, 28.0),
+                            vec2(pair_btn, 28.0),
                             "Shuffle",
                             |p, c, hov, held| {
                                 let col = if self.library.shuffle {
@@ -558,7 +559,7 @@ impl OopyloApp {
                             vp_shuffle = true;
                         }
                         let rp =
-                            plain_icon_button(ui, vec2(28.0, 28.0), "Repeat", |p, c, hov, held| {
+                            plain_icon_button(ui, vec2(pair_btn, 28.0), "Repeat", |p, c, hov, held| {
                                 let col = if self.library.repeat || self.library.repeat_all {
                                     pal.accent
                                 } else if hov || held {

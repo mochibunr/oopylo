@@ -122,6 +122,11 @@ impl AudioEngine {
         let sink = builder
             .open_sink_or_fallback()
             .map_err(|e| format!("open output stream: {e}"))?;
+        let was_paused = self
+            .player
+            .as_ref()
+            .map(|p| p.is_paused())
+            .unwrap_or(false);
         let player = Player::connect_new(sink.mixer());
         self._sink = Some(sink);
         self.player = Some(player);
@@ -133,12 +138,17 @@ impl AudioEngine {
             self.device_name.as_deref().unwrap_or("system default")
         ));
         // A source was loaded when the device died/changed: reopen it and
-        // resume where we were.
+        // resume where we were (without auto-playing a paused track).
         if self.source.is_some() {
             let resume = self.last_pos;
             self.append_source()?;
             if resume > Duration::ZERO {
                 let _ = self.seek(resume);
+            }
+            if was_paused {
+                if let Some(p) = &self.player {
+                    p.pause();
+                }
             }
         }
         Ok(())

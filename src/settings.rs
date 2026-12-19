@@ -77,6 +77,8 @@ pub struct Appearance {
     pub reduce_motion: bool,
     pub reduce_transparency: bool,
     pub show_art_backdrop: bool,
+    /// Adapt the accent color from the currently playing track's album art.
+    pub adaptive_accent: bool,
     /// Sidebar width in points; None = automatic (~20% of the window).
     pub sidebar_width: Option<f32>,
 }
@@ -92,6 +94,7 @@ impl Default for Appearance {
             reduce_motion: false,
             reduce_transparency: false,
             show_art_backdrop: true,
+            adaptive_accent: true,
             sidebar_width: None,
         }
     }
@@ -131,6 +134,12 @@ pub fn parse_hex(s: &str) -> Option<(u8, u8, u8)> {
 pub struct PlaybackSettings {
     pub default_volume: f32,
     pub resume_last_song: bool,
+    /// Smoothly fade out and advance before a track ends.
+    pub automix: bool,
+    /// Fade-out duration in seconds (clamped 2..=12).
+    pub automix_secs: u32,
+    /// Automatically queue tracks related to the currently playing song.
+    pub smart_queue: bool,
 }
 
 impl Default for PlaybackSettings {
@@ -138,6 +147,9 @@ impl Default for PlaybackSettings {
         Self {
             default_volume: 0.7,
             resume_last_song: true,
+            automix: false,
+            automix_secs: 5,
+            smart_queue: true,
         }
     }
 }

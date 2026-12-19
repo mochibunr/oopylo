@@ -85,8 +85,8 @@ impl OopyloApp {
                         let resp = ui.allocate_response(vec2(art_size, art_size), Sense::Hover);
                         let r = resp.rect;
                         let mut p = ui.painter();
-                        p.fill(r, Corner::Radius(18.0), Color::gray(0.2));
-                        p.icon(r.center(), art_size * 0.3, Icon::Music, Color::gray(0.7));
+                        p.fill(r, Corner::Radius(18.0), pal.surface_raised);
+                        p.icon(r.center(), art_size * 0.3, Icon::Music, pal.text_tertiary);
                     }
                 });
                 ui.space(14.0);
@@ -134,7 +134,7 @@ impl OopyloApp {
                             } else if hov || held {
                                 pal.text_primary
                             } else {
-                                Color::gray(0.35)
+                                pal.text_tertiary
                             };
                             draw_shuffle_glyph(p, c, 18.0, col);
                         });
@@ -147,16 +147,16 @@ impl OopyloApp {
                             act_prev = true;
                         }
                     });
-                    let play_icon = if self.transport.state == Transport::Playing {
+                    let is_playing = matches!(
+                        self.transport.state,
+                        Transport::Playing | Transport::Buffering
+                    );
+                    let play_icon = if is_playing {
                         Icon::Pause
                     } else {
                         Icon::Play
                     };
-                    let tip = if self.transport.state == Transport::Playing {
-                        "Pause"
-                    } else {
-                        "Play"
-                    };
+                    let tip = if is_playing { "Pause" } else { "Play" };
                     let r = ui.add(
                         Button::new("")
                             .icon(play_icon)
@@ -182,7 +182,7 @@ impl OopyloApp {
                             } else if hov || held {
                                 pal.text_primary
                             } else {
-                                Color::gray(0.35)
+                                pal.text_tertiary
                             };
                             draw_repeat_glyph(p, c, 18.0, col);
                             if self.library.repeat {
@@ -205,10 +205,19 @@ impl OopyloApp {
                 });
 
                 // Seek.
-                let dur_f32 = cur.duration_f32().max(1.0);
+                let dur_f32 = cur
+                    .duration_secs
+                    .map(|s| s as f32)
+                    .or_else(|| self.audio.total_duration().map(|d| d.as_secs_f32()))
+                    .unwrap_or(0.0)
+                    .max(1.0);
                 let seek_w = (avail_w - 130.0).clamp(160.0, 520.0);
                 let cur_label = format_time(self.seek_secs as u32);
-                let dur_label = cur.duration_text();
+                let dur_label = if cur.duration_secs.is_some() {
+                    cur.duration_text()
+                } else {
+                    format_time(dur_f32 as u32)
+                };
                 ui.horizontal_centered(|ui| {
                     ui.caption(&cur_label);
                     let seek = seek_line(ui, &mut self.seek_secs, dur_f32, seek_w);
@@ -237,7 +246,7 @@ impl OopyloApp {
                         let col = if hov || held {
                             pal.text_primary
                         } else {
-                            Color::gray(0.45)
+                            pal.text_secondary
                         };
                         p.icon(c, 16.0, Icon::Layers, col);
                     });
@@ -267,13 +276,24 @@ impl OopyloApp {
                     // Same drag-reorder bookkeeping as the Queue page:
                     // row centers for the release hit-test, and the dragged
                     // row makes room for itself (space offset).
+                    let drag_preview = self.queue_drag_target();
                     self.queue_centers.clear();
                     for qi in start..self.library.queue.len() {
                         let top_y = ui.next_pos().y;
                         let center_y = top_y + crate::theme::metrics().row_h / 2.0;
                         self.queue_centers.push((qi, center_y));
-                        if self.drag_idx == Some(qi) && self.drag_dy.abs() > 0.5 {
-                            ui.space(self.drag_dy);
+                        let drop_above = matches!(drag_preview, Some((from, to)) if to == qi && to < from);
+                        let drop_below = matches!(drag_preview, Some((from, to)) if to == qi && to > from);
+                        if drop_above {
+                            let x0 = ui.next_pos().x;
+                            let w = ui.available_width();
+                            let mut p = ui.painter();
+                            p.fill(rect(x0 + 6.0, top_y - 1.0, (w - 12.0).max(20.0), 2.0), Corner::Circular(1.0), pal.accent);
+                            p.fill(rect(x0 + 2.0, top_y - 3.5, 7.0, 7.0), Corner::Circular(3.5), pal.accent);
+                        }
+                        let is_dragged = self.drag_idx == Some(qi);
+                        if is_dragged {
+                            ui.opacity = 0.45;
                         }
                         let t = &self.library.queue[qi];
                         let art = self.artwork.get(&t.video_id).copied();
@@ -291,6 +311,17 @@ impl OopyloApp {
                             &mut self.hover_key,
                             row_key(RowKind::Queue, qi, &t.video_id),
                         );
+                        if is_dragged {
+                            ui.opacity = 1.0;
+                        }
+                        if drop_below {
+                            let bot_y = ui.next_pos().y;
+                            let x0 = ui.next_pos().x;
+                            let w = ui.available_width();
+                            let mut p = ui.painter();
+                            p.fill(rect(x0 + 6.0, bot_y - 1.0, (w - 12.0).max(20.0), 2.0), Corner::Circular(1.0), pal.accent);
+                            p.fill(rect(x0 + 2.0, bot_y - 3.5, 7.0, 7.0), Corner::Circular(3.5), pal.accent);
+                        }
                         if let Some(a) = a {
                             row_outcome = Some((qi, a));
                         }
@@ -301,7 +332,9 @@ impl OopyloApp {
         // Apply transport flags (no ui borrow active here).
         if let Some(s) = seek_live {
             self.last_scrub_seek = s;
-            let _ = self.audio.seek(Duration::from_secs_f32(s.max(0.0)));
+            if self.transport.state != Transport::Ended {
+                let _ = self.audio.seek(Duration::from_secs_f32(s.max(0.0)));
+            }
         }
         if seek_request.is_some() {
             self.last_scrub_seek = 0.0;

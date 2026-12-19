@@ -222,7 +222,7 @@ impl OopyloApp {
                                 }
                             });
                             ui.add_enabled(has_current, |ui| {
-                                let playing = self.transport.state == Transport::Playing;
+                                let playing = matches!(self.transport.state, Transport::Playing | Transport::Buffering);
                                 let tip = if playing { "Pause" } else { "Play" };
                                 let t = motion.value(
                                     ui.ctx,
@@ -486,7 +486,9 @@ impl OopyloApp {
             // Live scrub: seek while dragging, throttled to 2 s steps so
             // the decoder is not thrashed.
             self.last_scrub_seek = s;
-            let _ = self.audio.seek(Duration::from_secs_f32(s.max(0.0)));
+            if self.transport.state != Transport::Ended {
+                let _ = self.audio.seek(Duration::from_secs_f32(s.max(0.0)));
+            }
         }
         if seek_request.is_some() {
             self.last_scrub_seek = 0.0;
@@ -560,10 +562,12 @@ impl OopyloApp {
         if act_retry {
             if let Some(track) = self.failed_track.clone() {
                 self.failed_track = None;
-                let pos = self.audio.position();
+                let pos = self.resume.peek().unwrap_or_else(|| self.audio.position());
                 self.start_track(track, true);
                 // Resume where it failed (start_track clears resume first).
-                self.resume.capture(pos);
+                if pos > Duration::ZERO {
+                    self.resume.capture(pos);
+                }
             }
         }
         if act_prev {

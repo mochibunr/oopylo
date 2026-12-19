@@ -28,6 +28,8 @@ pub enum Command {
     Lyrics(TrackItem),
     /// Warm the stream-URL cache for a likely next track (no audio work).
     Prefetch(TrackItem),
+    /// Fetch songs related to the currently playing track for Smart Queue.
+    Related(TrackItem),
 }
 
 pub enum Event {
@@ -61,6 +63,10 @@ pub enum Event {
         width: u32,
         height: u32,
         rgba: Vec<u8>,
+    },
+    RelatedResults {
+        for_video_id: String,
+        tracks: Vec<TrackItem>,
     },
     LyricsReady {
         video_id: String,
@@ -397,6 +403,7 @@ async fn download_track(
     let part = cache_dir.join(format!("{}.mp4.part", sanitize(&track.video_id)));
     let filter = audio_filter();
 
+    let client = stream_client();
     let mut last_err = String::new();
     for _attempt in 0..2 {
         let url = resolve_stream_url(yt, track, url_cache).await?;
@@ -408,9 +415,7 @@ async fn download_track(
         let mut failed = false;
         loop {
             let end = offset + chunk - 1;
-            let resp = match yt
-                .session
-                .http_client
+            let resp = match client
                 .get(&url)
                 .header("Range", format!("bytes={offset}-{end}"))
                 .send()
@@ -427,7 +432,15 @@ async fn download_track(
                 total = parse_content_range_total(resp.headers());
             }
             let status = resp.status();
+            if status.as_u16() == 416 && offset > 0 {
+                break;
+            }
             if !status.is_success() && status.as_u16() != 206 {
+                if matches!(status.as_u16(), 401 | 403 | 410) {
+                    if let Ok(mut c) = url_cache.lock() {
+                        c.remove(&track.video_id);
+                    }
+                }
                 last_err = format!("download status {status} at byte {offset}");
                 failed = true;
                 break;
@@ -445,7 +458,7 @@ async fn download_track(
                         downloaded: offset,
                         total,
                     });
-                    if (bytes.len() as u64) < chunk {
+                    if total.is_some_and(|t| offset >= t) {
                         break;
                     }
                 }
@@ -945,6 +958,68 @@ pub fn spawn(cache_dir: PathBuf, downloads_dir: PathBuf) -> ProviderHandle {
                             // Warm the URL cache for the likely next track;
                             // a failure is silent (the real open retries).
                             let _ = resolve_stream_url(&yt, &track, &url_cache).await;
+                        }
+                        Command::Related(track) => {
+                            let query = format!("{} radio", track.artist);
+                            let mut tracks: Vec<TrackItem> = match yt
+                                .search_music(&query, Some(MusicSearchFilter::Songs))
+                                .await
+                            {
+                                Ok(r) => r
+                                    .songs
+                                    .iter()
+                                    .map(|s| TrackItem {
+                                        video_id: s.video_id.clone(),
+                                        title: s.title.clone(),
+                                        artist: s
+                                            .artists
+                                            .iter()
+                                            .map(|a| a.name.as_str())
+                                            .collect::<Vec<_>>()
+                                            .join(", "),
+                                        album: s.album.as_ref().map(|a| a.title.clone()),
+                                        duration_secs: s
+                                            .duration
+                                            .as_deref()
+                                            .and_then(TrackItem::parse_duration),
+                                        duration: s.duration.clone(),
+                                        artwork: s.thumbnail.clone(),
+                                    })
+                                    .collect(),
+                                Err(_) => Vec::new(),
+                            };
+                            if tracks.is_empty() && !track.artist.trim().is_empty() {
+                                if let Ok(r) = yt
+                                    .search_music(&track.artist, Some(MusicSearchFilter::Songs))
+                                    .await
+                                {
+                                    tracks = r
+                                        .songs
+                                        .iter()
+                                        .map(|s| TrackItem {
+                                            video_id: s.video_id.clone(),
+                                            title: s.title.clone(),
+                                            artist: s
+                                                .artists
+                                                .iter()
+                                                .map(|a| a.name.as_str())
+                                                .collect::<Vec<_>>()
+                                                .join(", "),
+                                            album: s.album.as_ref().map(|a| a.title.clone()),
+                                            duration_secs: s
+                                                .duration
+                                                .as_deref()
+                                                .and_then(TrackItem::parse_duration),
+                                            duration: s.duration.clone(),
+                                            artwork: s.thumbnail.clone(),
+                                        })
+                                        .collect();
+                                }
+                            }
+                            let _ = ev.send(Event::RelatedResults {
+                                for_video_id: track.video_id.clone(),
+                                tracks,
+                            });
                         }
                     }
                 });

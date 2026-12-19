@@ -99,7 +99,10 @@ impl TransportState {
                 self.resume_to = None;
                 T::Idle
             }
-            (_, TransportEvent::LoadRequested) => T::Loading,
+            (_, TransportEvent::LoadRequested) => {
+                self.resume_to = None;
+                T::Loading
+            }
             (T::Loading | T::Reconnecting, TransportEvent::SourceReady) => T::Buffering,
             (T::Buffering, TransportEvent::BufferOk) => {
                 let to = self.resume_to.take().unwrap_or(T::Playing);
@@ -127,7 +130,10 @@ impl TransportState {
                 T::Reconnecting
             }
             (T::Playing, TransportEvent::Play) => T::Playing,
-            (T::Paused, TransportEvent::Play) => T::Playing,
+            (T::Paused, TransportEvent::Play) => {
+                self.resume_to = None;
+                T::Playing
+            }
             (T::Buffering, TransportEvent::Play) => {
                 self.resume_to = Some(T::Playing);
                 T::Buffering
@@ -140,7 +146,10 @@ impl TransportState {
                 self.resume_to = Some(T::Paused);
                 T::Paused
             }
-            (_, TransportEvent::Failed) => T::Failed,
+            (_, TransportEvent::Failed) => {
+                self.resume_to = None;
+                T::Failed
+            }
             (state, _) => state,
         };
         self.state = next;

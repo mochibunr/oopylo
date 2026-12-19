@@ -198,6 +198,19 @@ struct OopyloApp {
     search_rect: Option<Rect>,
     search_id: Option<Id>,
     search_focused: bool,
+    /// Grace frames keeping the recent-search popup alive while a click lands.
+    search_suggest_grace: u8,
+    /// Debounced live search state.
+    live_search_prev: String,
+    live_search_due: Option<f64>,
+    /// Extracted vibrant accent RGB from the current track's hero artwork.
+    adaptive_accent: Option<(u8, u8, u8)>,
+    /// Automix fade-in state: `pending` survives Loading/Buffering until Playing.
+    automix_pending_fade_in: bool,
+    automix_fade_in_at: Option<f64>,
+    automix_prefetched_id: Option<String>,
+    /// Last track ID for which Smart Queue requested related songs.
+    smart_queue_for_id: Option<String>,
     /// Any text field had focus this frame: plain keys (Space, arrows,
     /// '/', '?') must go to the field, not to playback shortcuts.
     text_focus: bool,
@@ -210,8 +223,7 @@ struct OopyloApp {
     prev_folder: usize,
     /// Queue drag-reorder state (handle drags; see rows.rs Drag* actions).
     drag_idx: Option<usize>,
-    drag_dy: f32,
-    drag_centers: Vec<(usize, f32)>,
+    drag_pointer_y: Option<f32>,
     queue_centers: Vec<(usize, f32)>,
     debug_printed: bool,
     last_screen: (f32, f32),
@@ -324,14 +336,21 @@ impl OopyloApp {
             search_rect: None,
             search_id: None,
             search_focused: false,
+            search_suggest_grace: 0,
+            live_search_prev: String::new(),
+            live_search_due: None,
+            adaptive_accent: None,
+            automix_pending_fade_in: false,
+            automix_fade_in_at: None,
+            automix_prefetched_id: None,
+            smart_queue_for_id: None,
             text_focus: false,
             downloading: HashSet::new(),
             editing_playlist: None,
             lyrics_last_active: 0.0,
             prev_folder: F_SEARCH,
             drag_idx: None,
-            drag_dy: 0.0,
-            drag_centers: Vec::new(),
+            drag_pointer_y: None,
             queue_centers: Vec::new(),
             debug_printed: false,
             last_screen: (0.0, 0.0),
@@ -344,7 +363,7 @@ impl OopyloApp {
 
     /// Role-based colors for the current appearance.
     pub(crate) fn palette(&self) -> theme::Palette {
-        theme::palette(&self.settings.appearance, self.os_dark)
+        theme::palette(&self.settings.appearance, self.os_dark, self.adaptive_accent)
     }
 
     /// Motion helper honoring the Reduce motion setting.
@@ -390,6 +409,10 @@ impl OopyloApp {
     }
 
     fn submit_search(&mut self) {
+        self.submit_search_impl(true);
+    }
+
+    fn submit_search_impl(&mut self, record_history: bool) {
         if std::env::var_os("OOPLYLO_DEBUG_LAYOUT").is_some() {
             eprintln!(
                 "DEBUG submit_search query={:?} loading={}",
@@ -400,9 +423,13 @@ impl OopyloApp {
         if q.is_empty() || self.loading {
             return;
         }
+        self.live_search_due = None;
+        self.live_search_prev = self.query.clone();
         self.folder = F_SEARCH;
-        self.library.push_recent_search(&q);
-        self.save_library();
+        if record_history {
+            self.library.push_recent_search(&q);
+            self.save_library();
+        }
         // Same query as last time: show its results immediately instead of
         // an empty page while the network request runs.
         if let Some((last_q, cached)) = &self.last_search {
@@ -582,12 +609,47 @@ impl OopyloApp {
                     rgba,
                 } => {
                     if width > 0 && height > 0 && rgba.len() >= (width * height * 4) as usize {
+                        if self.current_id().as_deref() == Some(video_id.as_str()) {
+                            self.adaptive_accent = theme::extract_accent_from_rgba(&rgba);
+                        }
                         let id = ctx.add_image(width, height, rgba);
                         // Keep exactly one hero image alive.
                         if let Some((_, old)) = self.hero_art.take() {
                             ctx.remove_image(old);
                         }
                         self.hero_art = Some((video_id, id));
+                    }
+                }
+                Event::RelatedResults {
+                    for_video_id,
+                    tracks,
+                } => {
+                    if self.settings.playback.smart_queue
+                        && self.current_id().as_deref() == Some(for_video_id.as_str())
+                    {
+                        let mut existing: HashSet<String> = self
+                            .library
+                            .queue
+                            .iter()
+                            .map(|t| t.video_id.clone())
+                            .collect();
+                        existing.insert(for_video_id);
+                        let mut added = 0usize;
+                        for t in tracks {
+                            if added >= 5 {
+                                break;
+                            }
+                            if existing.insert(t.video_id.clone()) {
+                                self.library.queue.push(t);
+                                added += 1;
+                            }
+                        }
+                        if added > 0 {
+                            self.invalidate_bag();
+                            self.save_library();
+                            self.pending_toast =
+                                Some(format!("Smart queue: added {added} similar songs"));
+                        }
                     }
                 }
                 Event::LyricsReady { video_id, data } => {
@@ -730,14 +792,14 @@ impl App for OopyloApp {
     fn setup(&mut self, ctx: &mut Context) {
         // Theme comes from settings (Auto follows the OS appearance when
         // known). Applied every frame too, so changes are live.
-        theme::apply(ctx, &self.settings.appearance, self.os_dark);
+        theme::apply(ctx, &self.settings.appearance, self.os_dark, self.adaptive_accent);
     }
 
     fn update(&mut self, ctx: &mut Context, _: &FrameInfo) {
         self.text_focus = false;
         // Appearance settings apply live (theme, accent, motion,
         // transparency).
-        theme::apply(ctx, &self.settings.appearance, self.os_dark);
+        theme::apply(ctx, &self.settings.appearance, self.os_dark, self.adaptive_accent);
         // Audio tuning from settings (cheap atomics read by the fetcher).
         provider::set_cache_cap_bytes(self.settings.storage.cache_cap_mb * 1_000_000);
         // 256 KiB per second of buffer-ahead: the full 1-30 s slider range
@@ -1187,10 +1249,157 @@ impl App for OopyloApp {
         // are in the header/corner, search lives in the sidebar.)
         // Search suggestions: recent searches under the focused field,
         // filtered by the current query. Clicking one runs it.
+        // Debounced live search: when the user types in the search field,
+        // automatically run a search after 400 ms without polluting history.
+        if self.query != self.live_search_prev {
+            self.live_search_prev = self.query.clone();
+            if self.search_focused && self.query.trim().len() >= 2 {
+                self.live_search_due = Some(ctx.time + 0.40);
+            } else {
+                self.live_search_due = None;
+            }
+        }
+        if let Some(due) = self.live_search_due {
+            if ctx.time >= due && !self.loading {
+                self.live_search_due = None;
+                self.submit_search_impl(false);
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(80));
+            }
+        }
+        // Smart Queue: fetch related songs when nearing the end of the queue.
+        if self.settings.playback.smart_queue {
+            if let Some(cur) = self.current_track.clone() {
+                let remaining = self
+                    .queue_pos
+                    .map(|p| self.library.queue.len().saturating_sub(p + 1))
+                    .unwrap_or(self.library.queue.len());
+                if remaining <= 1 && self.smart_queue_for_id.as_deref() != Some(cur.video_id.as_str())
+                {
+                    self.smart_queue_for_id = Some(cur.video_id.clone());
+                    let _ = self.provider.cmd.send(Command::Related(cur));
+                }
+            }
+        }
+        // Global queue drag tracking: reads live pointer Y directly (never
+        // accumulated delta.y) and commits on pointer release anywhere on screen.
+        if self.drag_idx.is_some() {
+            if let Some(pointer) = ctx.input.pointer {
+                self.drag_pointer_y = Some(pointer.y);
+            }
+            if ctx.input.released {
+                let pending = self.queue_drag_target();
+                self.drag_idx = None;
+                self.drag_pointer_y = None;
+                if let Some((from, to)) = pending {
+                    if to != from {
+                        self.queue_move(from, to);
+                    }
+                }
+            }
+        }
+        // Automix: cosine/sine equal-power fade-out before track end, prefetch
+        // the next track URL ahead of time, and hold `pending_fade_in` across
+        // Loading/Buffering so the fade-in actually runs once Playing resumes.
+        if !self.settings.playback.automix {
+            if self.automix_fade_in_at.take().is_some() || self.automix_pending_fade_in {
+                self.automix_pending_fade_in = false;
+                self.audio.set_volume(self.library.volume);
+            }
+        } else {
+            match self.transport.state {
+                Transport::Playing => {
+                    if self.automix_pending_fade_in {
+                        self.automix_pending_fade_in = false;
+                        self.automix_fade_in_at = Some(ctx.time);
+                        self.audio.set_volume(0.0);
+                    }
+                    if let Some(t0) = self.automix_fade_in_at {
+                        let elapsed = (ctx.time - t0) as f32;
+                        let fade_in_dur = 2.0f32;
+                        if elapsed >= fade_in_dur {
+                            self.automix_fade_in_at = None;
+                            self.audio.set_volume(self.library.volume);
+                        } else {
+                            let u = (elapsed / fade_in_dur).clamp(0.0, 1.0);
+                            let k = (u * std::f32::consts::FRAC_PI_2).sin();
+                            self.audio.set_volume(self.library.volume * k);
+                        }
+                    } else {
+                        let fade_len = self.settings.playback.automix_secs.clamp(2, 12) as f32;
+                        // Prefer real decoded duration over search metadata.
+                        let dur_opt = self
+                            .audio
+                            .total_duration()
+                            .map(|d| d.as_secs_f32())
+                            .or_else(|| {
+                                self.current_track
+                                    .as_ref()
+                                    .and_then(|t| t.duration_secs)
+                                    .map(|s| s as f32)
+                            });
+                        if let Some(dur) = dur_opt {
+                            if dur > fade_len + 6.0 {
+                                let pos = self.audio.position().as_secs_f32();
+                                let rem = dur - pos;
+                                // Warm the next track's URL before the fade begins.
+                                if rem <= fade_len + 8.0 && rem > 1.0 && !self.library.repeat {
+                                    if let Some(next_i) =
+                                        queue::next_index(&self.library.queue, self.queue_pos)
+                                    {
+                                        if let Some(next_t) =
+                                            self.library.queue.get(next_i).cloned()
+                                        {
+                                            if self.automix_prefetched_id.as_deref()
+                                                != Some(next_t.video_id.as_str())
+                                            {
+                                                self.automix_prefetched_id =
+                                                    Some(next_t.video_id.clone());
+                                                let _ = self
+                                                    .provider
+                                                    .cmd
+                                                    .send(Command::Prefetch(next_t));
+                                            }
+                                        }
+                                    }
+                                }
+                                if rem <= 0.35 && rem > -1.0 && !self.library.repeat {
+                                    self.automix_pending_fade_in = true;
+                                    self.automix_fade_in_at = None;
+                                    self.audio.set_volume(0.0);
+                                    self.next_track(false);
+                                } else if rem <= fade_len && rem > 0.35 {
+                                    let u = ((rem - 0.35) / (fade_len - 0.35)).clamp(0.0, 1.0);
+                                    let k = (u * std::f32::consts::FRAC_PI_2).sin();
+                                    self.audio.set_volume(self.library.volume * k);
+                                }
+                            }
+                        }
+                    }
+                }
+                // Keep `automix_pending_fade_in` alive while the new track loads/buffers.
+                Transport::Loading | Transport::Buffering | Transport::Reconnecting => {}
+                // Only abort fade-in on deliberate stop/pause/end/failure.
+                Transport::Idle | Transport::Paused | Transport::Ended | Transport::Failed => {
+                    if self.automix_fade_in_at.take().is_some() || self.automix_pending_fade_in {
+                        self.automix_pending_fade_in = false;
+                        self.audio.set_volume(self.library.volume);
+                    }
+                }
+            }
+        }
+        // Search suggestions: keep open briefly after focus leaves so clicking
+        // a recent search item always registers before the popup closes.
+        if self.search_focused {
+            self.search_suggest_grace = 6;
+        } else if self.search_suggest_grace > 0 {
+            self.search_suggest_grace -= 1;
+        }
         let mut suggestion_clicked: Option<String> = None;
-        if self.folder == F_SEARCH && self.search_focused && !self.loading {
+        let show_suggest = (self.search_focused || self.search_suggest_grace > 0) && !self.loading;
+        if show_suggest {
             if let (Some(srect), Some(sid)) = (self.search_rect, self.search_id) {
-                let sugg = self.library.search_suggestions(&self.query, 5);
+                let sugg = self.library.search_suggestions(&self.query, 6);
                 if !sugg.is_empty() {
                     ctx.set_popup(sid.with("suggest"), true);
                     let anchor = Rect {
@@ -1212,11 +1421,12 @@ impl App for OopyloApp {
             }
         }
         if let Some(q) = suggestion_clicked {
+            self.search_suggest_grace = 0;
+            if let Some(sid) = self.search_id {
+                ctx.set_popup(sid.with("suggest"), false);
+            }
             self.query = q;
             self.submit_search();
-            if let Some(sid) = self.search_id {
-                ctx.set_focus(Some(sid));
-            }
         }
         let fav_ids: HashSet<String> = self
             .library
@@ -1518,19 +1728,31 @@ impl App for OopyloApp {
                                 // Manual handle drag (ui.reorder's outer
                                 // drag interact would steal hover/clicks
                                 // from the rows' own buttons).
+                                let drag_preview = self.queue_drag_target();
+                                let pal = self.palette();
                                 self.queue_centers.clear();
                                 for qi in start..self.library.queue.len() {
                                     let top_y = ui.next_pos().y;
                                     let center_y = top_y + theme::metrics().row_h / 2.0;
                                     self.queue_centers.push((qi, center_y));
+                                    let drop_above = matches!(drag_preview, Some((from, to)) if to == qi && to < from);
+                                    let drop_below = matches!(drag_preview, Some((from, to)) if to == qi && to > from);
+                                    if drop_above {
+                                        let x0 = ui.next_pos().x;
+                                        let w = ui.available_width();
+                                        let mut p = ui.painter();
+                                        p.fill(rect(x0 + 6.0, top_y - 1.0, (w - 12.0).max(20.0), 2.0), Corner::Circular(1.0), pal.accent);
+                                        p.fill(rect(x0 + 2.0, top_y - 3.5, 7.0, 7.0), Corner::Circular(3.5), pal.accent);
+                                    }
+                                    let is_dragged = self.drag_idx == Some(qi);
+                                    if is_dragged {
+                                        ui.opacity = 0.45;
+                                    }
                                     let t = &self.library.queue[qi];
                                     let art = self.artwork.get(&t.video_id).copied();
                                     let fav = fav_ids.contains(&t.video_id);
                                     let key =
                                         crate::views::row_key(RowKind::Queue, qi, &t.video_id);
-                                    if self.drag_idx == Some(qi) && self.drag_dy.abs() > 0.5 {
-                                        ui.space(self.drag_dy);
-                                    }
                                     let a = crate::rows::track_row(
                                         ui,
                                         t,
@@ -1544,6 +1766,17 @@ impl App for OopyloApp {
                                         &mut self.hover_key,
                                         key,
                                     );
+                                    if is_dragged {
+                                        ui.opacity = 1.0;
+                                    }
+                                    if drop_below {
+                                        let bot_y = ui.next_pos().y;
+                                        let x0 = ui.next_pos().x;
+                                        let w = ui.available_width();
+                                        let mut p = ui.painter();
+                                        p.fill(rect(x0 + 6.0, bot_y - 1.0, (w - 12.0).max(20.0), 2.0), Corner::Circular(1.0), pal.accent);
+                                        p.fill(rect(x0 + 2.0, bot_y - 3.5, 7.0, 7.0), Corner::Circular(3.5), pal.accent);
+                                    }
                                     if let Some(a) = a {
                                         outcome = Some(ViewOutcome::Row(qi, a));
                                     }
@@ -1689,6 +1922,7 @@ impl App for OopyloApp {
                     self.draw_settings(ui, bottom);
                 }
                 _ => {
+                    let pal = self.palette();
                     let pi = self.folder - F_PLAYLIST_BASE;
                     let (playlist_name_now, track_count, first_art, total_secs, all_downloaded) =
                         match self.library.playlists.get(pi) {
@@ -1724,11 +1958,11 @@ impl App for OopyloApp {
                                 check_tip,
                                 |p, c, hov, held| {
                                     let col = if all_downloaded {
-                                        crate::theme::accent()
+                                        pal.accent
                                     } else if hov || held {
-                                        Color::BLACK
+                                        pal.text_primary
                                     } else {
-                                        Color::gray(0.45)
+                                        pal.text_secondary
                                     };
                                     p.icon(c, 16.0, Icon::Check, col);
                                 },
@@ -1742,9 +1976,9 @@ impl App for OopyloApp {
                                 "Playlist actions",
                                 |p, c, hov, held| {
                                     let col = if hov || held {
-                                        Color::BLACK
+                                        pal.text_primary
                                     } else {
-                                        Color::gray(0.45)
+                                        pal.text_secondary
                                     };
                                     p.icon(c, 16.0, Icon::Ellipsis, col);
                                 },
@@ -1846,9 +2080,9 @@ impl App for OopyloApp {
                                         "Rename playlist",
                                         |p, c, hov, held| {
                                             let col = if hov || held {
-                                                Color::BLACK
+                                                pal.text_primary
                                             } else {
-                                                Color::gray(0.45)
+                                                pal.text_secondary
                                             };
                                             p.icon(c, 14.0, Icon::Pencil, col);
                                         },
@@ -1916,8 +2150,8 @@ impl App for OopyloApp {
                                         ui.allocate_response(vec2(cover, cover), Sense::Hover);
                                     let r = resp.rect;
                                     let mut p = ui.painter();
-                                    p.fill(r, Corner::Radius(16.0), Color::gray(0.2));
-                                    p.icon(r.center(), cover * 0.3, Icon::Music, Color::gray(0.65));
+                                    p.fill(r, Corner::Radius(16.0), pal.surface_raised);
+                                    p.icon(r.center(), cover * 0.3, Icon::Music, pal.text_tertiary);
                                 }
                             }
                             ui.space(18.0);
@@ -1934,8 +2168,8 @@ impl App for OopyloApp {
                                 let resp = ui.allocate_response(vec2(cover, cover), Sense::Hover);
                                 let r = resp.rect;
                                 let mut p = ui.painter();
-                                p.fill(r, Corner::Radius(16.0), Color::gray(0.2));
-                                p.icon(r.center(), cover * 0.3, Icon::Music, Color::gray(0.65));
+                                p.fill(r, Corner::Radius(16.0), pal.surface_raised);
+                                p.icon(r.center(), cover * 0.3, Icon::Music, pal.text_tertiary);
                             }
                         }
                         ui.space(12.0);
@@ -2279,6 +2513,7 @@ impl App for OopyloApp {
 
         if self.show_shortcuts {
             let mut open = true;
+            let mut close_modal = false;
             let pal = self.palette();
             rust_glass::widgets::dialog::modal(
                 ctx,
@@ -2304,18 +2539,52 @@ impl App for OopyloApp {
                     ui.space(theme::SPACE_8);
                     ui.horizontal(|ui| {
                         if ui.button("Close").clicked() {
-                            // The modal owns `open`; closing is handled by Esc
-                            // or the next '?' press, so just hint.
+                            close_modal = true;
                         }
                         ui.caption("Esc or ? closes");
                     });
                 },
             );
-            if !open {
+            if !open || close_modal {
                 self.show_shortcuts = false;
             }
         }
 
+        // Floating drag pill following the pointer while reordering queue.
+        if let (Some(drag_qi), Some(py), Some(ptr)) =
+            (self.drag_idx, self.drag_pointer_y, ctx.input.pointer)
+        {
+            if let Some(t) = self.library.queue.get(drag_qi) {
+                let pal = self.palette();
+                let gw = 220.0f32.min((screen.width() - 40.0).max(120.0));
+                let gx = (ptr.x + 14.0).clamp(12.0, (screen.width() - gw - 12.0).max(12.0));
+                let gy = (py - 18.0).clamp(12.0, (screen.height() - 48.0).max(12.0));
+                let pill_rect = rect(gx, gy, gw, 36.0);
+                let title = crate::rows::truncate(&t.title, 24);
+                region(ctx, "drag-ghost", pill_rect, |ui| {
+                    let r = ui.max_rect;
+                    {
+                        let mut p = ui.painter();
+                        p.fill(r, Corner::Radius(10.0), pal.surface_raised);
+                        p.stroke(r, Corner::Radius(10.0), 1.0, pal.accent.alpha(0.65));
+                        p.fill(
+                            rect(r.min.x + 6.0, r.min.y + 8.0, 3.0, r.height() - 16.0),
+                            Corner::Circular(1.5),
+                            pal.accent,
+                        );
+                    }
+                    ui.space(8.0);
+                    ui.horizontal(|ui| {
+                        ui.space(16.0);
+                        ui.styled_text(
+                            &title,
+                            TextStyle::new(12.5).weight(Weight::Semibold),
+                            pal.text_primary,
+                        );
+                    });
+                });
+            }
+        }
         self.publish_media();
         if self.loading || self.art_pending > 0 {
             ctx.request_repaint_after(Duration::from_millis(120));
@@ -2537,7 +2806,16 @@ mod tests {
         h.step(&mut app, 1.0 / 60.0, &[Event::PointerUp]);
         h.settle(&mut app, 0.5);
         assert!(app.current_track.is_some(), "row click should select track");
-        assert!(app.loading, "row click should start loading");
+        assert!(
+            app.loading
+                || matches!(
+                    app.transport.state,
+                    Transport::Loading | Transport::Buffering | Transport::Playing
+                ),
+            "row click should start loading (loading={}, state={:?})",
+            app.loading,
+            app.transport.state
+        );
         // Provider thread resolves/downloads in the background (real
         // network + wall-clock); step frames until playback starts.
         for _ in 0..300 {

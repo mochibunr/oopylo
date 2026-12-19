@@ -30,9 +30,6 @@ impl TrackItem {
         }
     }
 
-    pub fn duration_f32(&self) -> f32 {
-        self.duration_secs.unwrap_or(0) as f32
-    }
 }
 
 /// Lowercase alphanumeric form, for duplicate detection.
@@ -83,7 +80,11 @@ pub enum LyricsData {
 }
 
 pub fn format_time(secs: u32) -> String {
-    format!("{}:{:02}", secs / 60, secs % 60)
+    if secs >= 3600 {
+        format!("{}:{:02}:{:02}", secs / 3600, (secs % 3600) / 60, secs % 60)
+    } else {
+        format!("{}:{:02}", secs / 60, secs % 60)
+    }
 }
 
 #[cfg(test)]
@@ -97,6 +98,7 @@ mod tests {
         assert_eq!(TrackItem::parse_duration("abc"), None);
         assert_eq!(format_time(259), "4:19");
         assert_eq!(format_time(65), "1:05");
+        assert_eq!(format_time(3723), "1:02:03");
     }
 
     #[test]

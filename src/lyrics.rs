@@ -191,7 +191,7 @@ impl OopyloApp {
                 dim
             }
         };
-        let playing = self.transport.state == Transport::Playing;
+        let playing = matches!(self.transport.state, Transport::Playing | Transport::Buffering);
         let repeat_active = self.library.repeat || self.library.repeat_all;
         let repeat_one = self.library.repeat;
         let repeat_tip = if self.library.repeat {
@@ -209,6 +209,8 @@ impl OopyloApp {
         let mut act_queue = false;
         let mut seek_req: Option<f32> = None;
         let mut seek_live: Option<f32> = None;
+        let mut volume_changed = false;
+        let mut toggle_mute = false;
         let can_prev = self.can_go_previous();
         let can_next = self.can_go_next();
         let has_current = self.current_track.is_some();
@@ -217,6 +219,46 @@ impl OopyloApp {
         ui.space(offset.max(0.0) * 0.4);
         ui.horizontal_centered(|ui| {
             ui.spacing = 6.0;
+            // Volume button on the outer left edge (mirroring Queue on the far
+            // right) so Play/Pause stays perfectly centered (3 left, 3 right).
+            let muted = self.library.volume <= 0.001;
+            let vol_tip = if muted { "Volume (muted)" } else { "Volume" };
+            let vb = plain_icon_button(ui, vec2(30.0, 30.0), vol_tip, |p, c, hov, held| {
+                p.icon(c, 17.0, Icon::Volume, tint(false, hov, held));
+                if muted {
+                    p.line(
+                        vec2(c.x - 6.0, c.y + 6.0),
+                        vec2(c.x + 6.0, c.y - 6.0),
+                        1.8,
+                        pal.accent,
+                    );
+                }
+            });
+            let vol_pid = vb.id.with("vol-pop");
+            if vb.clicked() {
+                ui.ctx.set(vol_pid, vb.rect.center());
+                crate::rows::open_menu(ui.ctx, vol_pid);
+            }
+            let vol_anchor = Rect {
+                min: vec2(vb.rect.min.x, vb.rect.min.y - 8.0),
+                max: vec2(vb.rect.max.x, vb.rect.min.y - 8.0),
+            };
+            popup(ui.ctx, vol_pid, vol_anchor, 196.0, |ui| {
+                ui.horizontal(|ui| {
+                    let pct = format!("{}%", (self.library.volume * 100.0).round() as u32);
+                    ui.caption(&pct);
+                    ui.horizontal_right(|ui| {
+                        let mlabel = if muted { "Unmute" } else { "Mute" };
+                        if ui.add(Button::new(mlabel).small()).clicked() {
+                            toggle_mute = true;
+                        }
+                    });
+                });
+                let sr = ui.add(Slider::new(&mut self.library.volume, 0.0..=1.0).width(168.0));
+                if sr.changed() {
+                    volume_changed = true;
+                }
+            });
             let sh = plain_icon_button(ui, vec2(30.0, 30.0), "Shuffle", |p, c, hov, held| {
                 draw_shuffle_glyph(p, c, 17.0, tint(self.library.shuffle, hov, held));
             });
@@ -231,10 +273,6 @@ impl OopyloApp {
                     act_prev = true;
                 }
             });
-            // Balance the row: two items sit left of play, three right of it,
-            // so without an equal-width invisible item the play button lands
-            // 18pt left of the row's center.
-            ui.allocate_response(vec2(30.0, 30.0), Sense::Hover);
             ui.add_enabled(has_current, |ui| {
                 let r = plain_icon_button(
                     ui,
@@ -316,6 +354,18 @@ impl OopyloApp {
             ui.caption(&format_time(dur as u32));
         });
         ui.opacity = 1.0;
+        if toggle_mute {
+            if self.library.volume > 0.001 {
+                self.prev_volume = self.library.volume;
+                self.set_volume(0.0);
+            } else {
+                self.set_volume(self.prev_volume.max(0.25));
+            }
+        }
+        if volume_changed {
+            let v = self.library.volume;
+            self.audio.set_volume(v);
+        }
         if act_shuffle {
             self.toggle_shuffle();
         }
@@ -514,11 +564,22 @@ impl OopyloApp {
                     if items == 0 {
                         ui.caption("Nothing queued after this song.");
                     }
+                    let drag_preview = self.queue_drag_target();
                     for qi in start..self.library.queue.len() {
                         let top_y = ui.next_pos().y;
                         self.queue_centers.push((qi, top_y + 15.0));
-                        if self.drag_idx == Some(qi) && self.drag_dy.abs() > 0.5 {
-                            ui.space(self.drag_dy);
+                        let drop_above = matches!(drag_preview, Some((from, to)) if to == qi && to < from);
+                        let drop_below = matches!(drag_preview, Some((from, to)) if to == qi && to > from);
+                        if drop_above {
+                            let x0 = ui.next_pos().x;
+                            let w = ui.available_width();
+                            let mut p = ui.painter();
+                            p.fill(rect(x0 + 6.0, top_y - 1.0, (w - 12.0).max(20.0), 2.0), Corner::Circular(1.0), pal.accent);
+                            p.fill(rect(x0 + 2.0, top_y - 3.5, 6.0, 6.0), Corner::Circular(3.0), pal.accent);
+                        }
+                        let is_dragged = self.drag_idx == Some(qi);
+                        if is_dragged {
+                            ui.opacity = 0.45;
                         }
                         let key = crate::views::row_key(
                             RowKind::Queue,
@@ -529,8 +590,10 @@ impl OopyloApp {
                         ui.horizontal(|ui| {
                             // Drag handle strip.
                             let hresp = ui.allocate_response(vec2(14.0, 30.0), Sense::Drag);
-                            if hresp.hovered() {
+                            if hresp.hovered() || hresp.held {
                                 ui.ctx.cursor = rust_glass::context::Cursor::Grab;
+                                row_hovered = true;
+                                self.hover_key = Some(key);
                             }
                             if hresp.released {
                                 drag_action = Some((qi, RowAction::DragReleased));
@@ -678,6 +741,17 @@ impl OopyloApp {
                                 }
                             }
                         });
+                        if is_dragged {
+                            ui.opacity = 1.0;
+                        }
+                        if drop_below {
+                            let bot_y = ui.next_pos().y;
+                            let x0 = ui.next_pos().x;
+                            let w = ui.available_width();
+                            let mut p = ui.painter();
+                            p.fill(rect(x0 + 6.0, bot_y - 1.0, (w - 12.0).max(20.0), 2.0), Corner::Circular(1.0), pal.accent);
+                            p.fill(rect(x0 + 2.0, bot_y - 3.5, 6.0, 6.0), Corner::Circular(3.0), pal.accent);
+                        }
                         if !row_hovered && self.hover_key == Some(key) {
                             self.hover_key = None;
                         }
@@ -965,7 +1039,7 @@ impl OopyloApp {
                 // already part of each line's height.
                 ui.spacing = 0.0;
                 if intro_dots {
-                    self.draw_dots(ui, col_w, dots_h);
+                    self.draw_dots(ui, col_w, dots_h, margin, text_w);
                 }
                 for (i, (line, lay)) in lines.iter().zip(layouts.iter()).enumerate() {
                     let is_cur = Some(i) == cur_idx;
@@ -975,7 +1049,12 @@ impl OopyloApp {
                     } else {
                         TextStyle::new(size)
                     };
-                    let resp = ui.allocate_response(vec2(col_w, lay.height), Sense::Click);
+                    let line_h = if gap_dots && is_cur {
+                        (lay.height - dots_h).max(0.0)
+                    } else {
+                        lay.height
+                    };
+                    let resp = ui.allocate_response(vec2(col_w, line_h), Sense::Click);
                     let r = resp.rect;
                     // Offscreen lines are allocated (scroll math needs their
                     // height) but never shaped, painted or blurred.
@@ -1073,7 +1152,7 @@ impl OopyloApp {
                         seek_target = Some(line.start);
                     }
                     if gap_dots && Some(i) == cur_idx {
-                        self.draw_dots(ui, col_w, dots_h);
+                        self.draw_dots(ui, col_w, dots_h, margin, text_w);
                     }
                 }
                 // Room below the last line so the jump can center late lines.
@@ -1106,8 +1185,8 @@ impl OopyloApp {
         }
     }
 
-    fn draw_dots(&self, ui: &mut Ui, col_w: f32, h: f32) {
-        let resp = ui.allocate_response(vec2(col_w, h), Sense::Click);
+    fn draw_dots(&self, ui: &mut Ui, col_w: f32, h: f32, margin: f32, text_w: f32) {
+        let resp = ui.allocate_response(vec2(col_w, h), Sense::Hover);
         let r = resp.rect;
         let t = ui.ctx.time;
         let base = if self.lyrics_on_dark() {
@@ -1115,15 +1194,28 @@ impl OopyloApp {
         } else {
             self.palette().text_primary
         };
+        let spacing = 22.0f32;
+        let dot_d = 8.0f32;
+        let span = 2.0 * spacing + dot_d;
+        let base_x = r.min.x + margin;
+        let start_x = match self.settings.lyrics.align {
+            crate::settings::LyricsAlign::Left => base_x + dot_d / 2.0,
+            crate::settings::LyricsAlign::Center => {
+                base_x + ((text_w - span) / 2.0).max(0.0) + dot_d / 2.0
+            }
+            crate::settings::LyricsAlign::Right => {
+                base_x + (text_w - span).max(0.0) + dot_d / 2.0
+            }
+        };
         let mut p = ui.painter();
         for i in 0..3 {
             let phase = (t * 2.2 - i as f64 * 0.7).sin();
             let alpha = (0.35 + 0.3 * phase).clamp(0.08, 0.85) as f32;
-            let cx = r.min.x + 14.0 + i as f32 * 22.0;
+            let cx = start_x + i as f32 * spacing;
             let cy = r.center().y;
             p.fill(
-                rect(cx - 4.0, cy - 4.0, 8.0, 8.0),
-                Corner::Circular(4.0),
+                rect(cx - 4.0, cy - 4.0, dot_d, dot_d),
+                Corner::Circular(dot_d / 2.0),
                 base.alpha(alpha),
             );
         }

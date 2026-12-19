@@ -137,6 +137,16 @@ impl OopyloApp {
                         dirty = true;
                     }
                     ui.space(theme::SPACE_12);
+                    if toggle_row(
+                        ui,
+                        &pal,
+                        "Match album art color",
+                        Some("Adapt accent color to the current song (Echo-style)"),
+                        &mut self.settings.appearance.adaptive_accent,
+                    ) {
+                        dirty = true;
+                    }
+                    ui.space(theme::SPACE_4);
                     ui.label("Accent color");
                     ui.horizontal(|ui| {
                         let presets = [
@@ -149,22 +159,24 @@ impl OopyloApp {
                             (AccentPreset::Pink, (0xE0, 0x5A, 0x9C)),
                         ];
                         for (preset, rgb) in presets {
-                            let selected = self.settings.appearance.accent == preset;
-                            let resp = ui.allocate_response(vec2(26.0, 26.0), Sense::Click);
+                            let selected = !self.settings.appearance.adaptive_accent
+                                && self.settings.appearance.accent == preset;
+                            let resp = ui.allocate_response(vec2(30.0, 30.0), Sense::Click);
                             let r = resp.rect;
                             let mut p = ui.painter();
                             let col = Color::hex(((rgb.0 as u32) << 16) | ((rgb.1 as u32) << 8) | rgb.2 as u32);
-                            p.fill(r.shrink(3.0), Corner::Circular(10.0), col);
+                            p.fill(r.shrink(if resp.hovered() { 2.0 } else { 4.0 }), Corner::Circular(12.0), col);
                             if selected {
                                 p.stroke(
                                     r.shrink(0.5),
-                                    Corner::Circular(12.5),
+                                    Corner::Circular(14.5),
                                     2.0,
                                     pal.text_primary,
                                 );
                             }
                             if resp.clicked() {
                                 self.settings.appearance.accent = preset;
+                                self.settings.appearance.adaptive_accent = false;
                                 dirty = true;
                             }
                         }
@@ -172,6 +184,16 @@ impl OopyloApp {
                     ui.space(theme::SPACE_8);
                     ui.horizontal(|ui| {
                         ui.label("Custom");
+                        if let Some((cr, cg, cb)) =
+                            crate::settings::parse_hex(&self.settings.appearance.accent_custom)
+                        {
+                            let swatch = ui.allocate_response(vec2(22.0, 22.0), Sense::Hover);
+                            ui.painter().fill(
+                                swatch.rect.shrink(1.0),
+                                Corner::Circular(10.0),
+                                Color::hex(((cr as u32) << 16) | ((cg as u32) << 8) | cb as u32),
+                            );
+                        }
                         let r = ui.add(
                             TextEdit::new(&mut self.settings.appearance.accent_custom)
                                 .hint("#RRGGBB")
@@ -180,12 +202,14 @@ impl OopyloApp {
                         if r.focused {
                             self.text_focus = true;
                         }
-                        if r.changed() {
+                        let apply_clicked = ui.add(Button::new("Apply").small()).clicked();
+                        if r.changed() || apply_clicked {
                             let valid =
                                 crate::settings::parse_hex(&self.settings.appearance.accent_custom)
                                     .is_some();
                             if valid {
                                 self.settings.appearance.accent = AccentPreset::Custom;
+                                self.settings.appearance.adaptive_accent = false;
                                 dirty = true;
                             }
                         }
@@ -231,6 +255,31 @@ impl OopyloApp {
                     }
                     if toggle_row(ui, &pal, "Resume last song on launch", Some("Restored paused at its last position"), &mut self.settings.playback.resume_last_song) {
                         dirty = true;
+                    }
+                    if toggle_row(
+                        ui,
+                        &pal,
+                        "Smart queue",
+                        Some("Auto-add songs related to what's playing when the queue runs low"),
+                        &mut self.settings.playback.smart_queue,
+                    ) {
+                        dirty = true;
+                    }
+                    if toggle_row(
+                        ui,
+                        &pal,
+                        "Automix (smooth transition)",
+                        Some("Fade out before a track ends and ease into the next song"),
+                        &mut self.settings.playback.automix,
+                    ) {
+                        dirty = true;
+                    }
+                    if self.settings.playback.automix {
+                        let mut fade_secs = self.settings.playback.automix_secs as f32;
+                        if slider_row(ui, "Transition length", &mut fade_secs, 2.0..=12.0, Some(1.0), " s") {
+                            self.settings.playback.automix_secs = fade_secs.round() as u32;
+                            dirty = true;
+                        }
                     }
 
                     // ---- Audio ----
@@ -353,7 +402,13 @@ impl OopyloApp {
                         });
                         ui.horizontal_right(|ui| {
                             if ui.button("Open").clicked() {
-                                crate::open_path(&self.downloads_dir());
+                                let dir = self
+                                    .settings
+                                    .storage
+                                    .download_folder
+                                    .clone()
+                                    .unwrap_or_else(crate::downloads_dir);
+                                crate::open_path(&dir);
                             }
                         });
                     });
@@ -646,6 +701,10 @@ impl OopyloApp {
                 added_history += 1;
             }
         }
+        self.library
+            .history
+            .sort_by(|a, b| b.played_at.cmp(&a.played_at));
+        self.library.history.truncate(200);
         self.save_library();
         Ok(format!(
             "Imported: {added_queue} queue tracks, {added_history} history entries"
