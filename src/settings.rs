@@ -9,6 +9,8 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::dsp::{EqPreset, EQ_BANDS, EQ_MAX_DB, EQ_MIN_DB, SPEED_MAX, SPEED_MIN};
+
 pub const CURRENT_VERSION: u32 = 1;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -28,24 +30,76 @@ pub enum Density {
     Compact,
 }
 
+/// Overall visual language: the Liquid Glass look, or the quiet flat
+/// "Calm" system from CALMDESIGN.md (warm neutrals, sage accent, no glass).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum LyricsSize {
-    Small,
+pub enum UiStyle {
     #[default]
-    Medium,
-    Large,
-    ExtraLarge,
+    LiquidGlass,
+    Calm,
 }
 
-impl LyricsSize {
+/// Lyrics font size as a percentage (1..=100) of the maximum scale.
+/// Stored as a plain number; old settings files that held the enum names
+/// ("small".."extra_large") are accepted on load so an upgrade keeps the
+/// user's choice.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LyricsSizePct(pub u32);
+
+impl Default for LyricsSizePct {
+    fn default() -> Self {
+        // The old Medium look (100% of the reference scale).
+        Self(71)
+    }
+}
+
+impl LyricsSizePct {
+    /// Scale factor for the lyrics line metrics: 100% is the old Extra
+    /// Large (1.4x), so the slider covers every size the enum had.
     pub fn scale(self) -> f32 {
-        match self {
-            LyricsSize::Small => 0.85,
-            LyricsSize::Medium => 1.0,
-            LyricsSize::Large => 1.2,
-            LyricsSize::ExtraLarge => 1.4,
+        1.4 * (self.0.clamp(1, 100) as f32) / 100.0
+    }
+
+    fn sanitized(self) -> Self {
+        Self(self.0.clamp(1, 100))
+    }
+}
+
+impl Serialize for LyricsSizePct {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        self.0.serialize(s)
+    }
+}
+
+impl<'de> Deserialize<'de> for LyricsSizePct {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        use serde::de::{self, Visitor};
+        struct V;
+        impl Visitor<'_> for V {
+            type Value = LyricsSizePct;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a lyrics size percentage or an old size name")
+            }
+            fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
+                Ok(LyricsSizePct(v.min(100) as u32).sanitized())
+            }
+            fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> {
+                Ok(LyricsSizePct(v.clamp(1, 100) as u32))
+            }
+            fn visit_f64<E: de::Error>(self, v: f64) -> Result<Self::Value, E> {
+                Ok(LyricsSizePct(v.round().clamp(1.0, 100.0) as u32))
+            }
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(match v {
+                    "small" => LyricsSizePct(61),
+                    "large" => LyricsSizePct(86),
+                    "extra_large" => LyricsSizePct(100),
+                    _ => LyricsSizePct::default(),
+                })
+            }
         }
+        d.deserialize_any(V)
     }
 }
 
@@ -64,10 +118,120 @@ pub enum AccentPreset {
     Custom,
 }
 
+/// Seek bar visual style (Android Material 3 family + the classic
+/// flat look). Purely visual: lives under Appearance, not Playback.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SeekBarStyle {
+    /// Continuous flat track + circular dot thumb (the original look).
+    Classic,
+    /// Material 3 slider: straight tracks, gap around a pill handle,
+    /// optional trailing stop dot.
+    M3,
+    /// Android media-player squiggle: traveling wave on the played part.
+    M3Wavy,
+    /// Material 3 Expressive: wave + bold pill + gaps + stop dot.
+    #[default]
+    M3Expressive,
+    /// Wavy played part + dotted remaining track.
+    M3Dotted,
+}
+
+/// Seek thumb shape, independent of the track style.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SeekThumbStyle {
+    /// Android vertical capsule; thins/tallens on hover and drag.
+    #[default]
+    Pill,
+    /// Classic circle that grows on hover/drag.
+    Circle,
+    /// No thumb at rest; fades in only on hover/drag.
+    Hidden,
+}
+
+/// Customization for every seek bar in the app (floating bar, rail,
+/// Now Playing, immersive lyrics, and the Settings preview). Every
+/// numeric field is clamped in `sanitized()`; the container
+/// `#[serde(default)]` keeps old files loading with these defaults.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SeekBarSettings {
+    pub style: SeekBarStyle,
+    pub thumb: SeekThumbStyle,
+    /// Wave height in points, clamped 1.5..=6.0.
+    pub amplitude: f32,
+    /// Wave period in points, clamped 16..=56.
+    pub wavelength: f32,
+    /// Wave scroll speed in cycles/second, clamped 0..=3 (0 = static).
+    pub speed: f32,
+    /// Track stroke thickness in points, clamped 2..=5.
+    pub thickness: f32,
+    /// Gap between track ends and the thumb (M3 styles), clamped 0..=8.
+    pub thumb_gap: f32,
+    /// Trailing stop-indicator dot at the end of the inactive track.
+    pub stop_dot: bool,
+    /// Smoothly flatten the wave when paused/idle.
+    pub flatten_when_paused: bool,
+    /// Smoothly flatten the wave under the pointer while scrubbing.
+    pub flatten_while_dragging: bool,
+    /// Indeterminate shimmer while buffering/reconnecting.
+    pub buffering_animation: bool,
+}
+
+impl Default for SeekBarSettings {
+    fn default() -> Self {
+        Self {
+            style: SeekBarStyle::M3Expressive,
+            thumb: SeekThumbStyle::Pill,
+            amplitude: 3.5,
+            wavelength: 28.0,
+            speed: 1.2,
+            thickness: 3.0,
+            thumb_gap: 4.0,
+            stop_dot: true,
+            flatten_when_paused: true,
+            flatten_while_dragging: true,
+            buffering_animation: true,
+        }
+    }
+}
+
+impl SeekBarSettings {
+    /// Clamp every numeric field to its supported range (non-finite
+    /// values fall back to the default), like the other sanitizers.
+    pub fn sanitized(self) -> Self {
+        let finite_or = |v: f32, d: f32| if v.is_finite() { v } else { d };
+        Self {
+            amplitude: finite_or(self.amplitude, 3.5).clamp(1.5, 6.0),
+            wavelength: finite_or(self.wavelength, 28.0).clamp(16.0, 56.0),
+            speed: finite_or(self.speed, 1.2).clamp(0.0, 3.0),
+            thickness: finite_or(self.thickness, 3.0).clamp(2.0, 5.0),
+            thumb_gap: finite_or(self.thumb_gap, 4.0).clamp(0.0, 8.0),
+            ..self
+        }
+    }
+
+    /// Styles whose played track is a wave.
+    pub fn is_wavy(&self) -> bool {
+        matches!(
+            self.style,
+            SeekBarStyle::M3Wavy | SeekBarStyle::M3Expressive | SeekBarStyle::M3Dotted
+        )
+    }
+
+    /// Styles with a visible gap between track ends and thumb.
+    pub fn uses_gap(&self) -> bool {
+        self.style != SeekBarStyle::Classic
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Appearance {
     pub theme: ThemeMode,
+    /// Liquid Glass or Calm (CALMDESIGN.md).
+    pub style: UiStyle,
     pub accent: AccentPreset,
     /// Hex color used when `accent == Custom` ("#RRGGBB").
     pub accent_custom: String,
@@ -81,12 +245,21 @@ pub struct Appearance {
     pub adaptive_accent: bool,
     /// Sidebar width in points; None = automatic (~20% of the window).
     pub sidebar_width: Option<f32>,
+    /// Tuck the floating player down to a slim progress pill while the
+    /// pointer is away from the bottom edge (reveals on approach).
+    pub auto_hide_player: bool,
+    /// Fade the player's secondary actions after 4s without pointer
+    /// movement (hover snaps them back).
+    pub idle_fade_player: bool,
+    /// Seek bar style customization (every seek surface reads this).
+    pub seek_bar: SeekBarSettings,
 }
 
 impl Default for Appearance {
     fn default() -> Self {
         Self {
             theme: ThemeMode::Auto,
+            style: UiStyle::LiquidGlass,
             accent: AccentPreset::Red,
             accent_custom: "#E5484D".to_string(),
             ui_scale: 100,
@@ -96,6 +269,44 @@ impl Default for Appearance {
             show_art_backdrop: true,
             adaptive_accent: true,
             sidebar_width: None,
+            auto_hide_player: false,
+            idle_fade_player: false,
+            seek_bar: SeekBarSettings::default(),
+        }
+    }
+}
+
+impl AccentPreset {
+    /// Selectable presets in display order (Custom is edited by its hex
+    /// field, not a swatch).
+    pub const PRESETS: [AccentPreset; 7] = [
+        AccentPreset::Red,
+        AccentPreset::Orange,
+        AccentPreset::Yellow,
+        AccentPreset::Green,
+        AccentPreset::Blue,
+        AccentPreset::Purple,
+        AccentPreset::Pink,
+    ];
+
+    /// Canonical RGB for this preset. The one source the theme, the audio
+    /// accent extraction clamp and the Settings swatches all read.
+    pub fn rgb(self, custom: &str) -> (u8, u8, u8) {
+        match self {
+            AccentPreset::Red => (0xE5, 0x48, 0x4D),
+            // Orange and Yellow sit in the luminance band that keeps the
+            // accent at least 3:1 on BOTH light and dark surfaces (WCAG
+            // non-text contrast; measured in theme.rs tests). Brighter
+            // originals failed on light, darker ones failed on dark.
+            AccentPreset::Orange => (0xCF, 0x5A, 0x0F),
+            AccentPreset::Yellow => (0xB0, 0x7A, 0x0C),
+            // Darkened like Orange/Yellow: the original green measured
+            // 2.96:1 on the light surface.
+            AccentPreset::Green => (0x1E, 0x8E, 0x4F),
+            AccentPreset::Blue => (0x2F, 0x7F, 0xE9),
+            AccentPreset::Purple => (0x8E, 0x5C, 0xE6),
+            AccentPreset::Pink => (0xE0, 0x5A, 0x9C),
+            AccentPreset::Custom => parse_hex(custom).unwrap_or((0xE5, 0x48, 0x4D)),
         }
     }
 }
@@ -103,16 +314,7 @@ impl Default for Appearance {
 impl Appearance {
     /// Accent RGB for the current preset.
     pub fn accent_rgb(&self) -> (u8, u8, u8) {
-        match self.accent {
-            AccentPreset::Red => (0xE5, 0x48, 0x4D),
-            AccentPreset::Orange => (0xF7, 0x6B, 0x1E),
-            AccentPreset::Yellow => (0xE2, 0xB3, 0x1C),
-            AccentPreset::Green => (0x30, 0xA4, 0x6C),
-            AccentPreset::Blue => (0x2F, 0x7F, 0xE9),
-            AccentPreset::Purple => (0x8E, 0x5C, 0xE6),
-            AccentPreset::Pink => (0xE0, 0x5A, 0x9C),
-            AccentPreset::Custom => parse_hex(&self.accent_custom).unwrap_or((0xE5, 0x48, 0x4D)),
-        }
+        self.accent.rgb(&self.accent_custom)
     }
 }
 
@@ -162,6 +364,20 @@ pub struct AudioSettings {
     /// Target buffered-ahead audio in seconds.
     pub buffer_ahead_secs: u32,
     pub verbose_audio_logging: bool,
+    /// Enable the 10-band biquad equalizer.
+    pub eq_enabled: bool,
+    /// Active EQ preset (`Custom` retains `eq_bands_db`).
+    pub eq_preset: EqPreset,
+    /// 10-band ISO octave gains in dB (-12..=12).
+    pub eq_bands_db: [f32; EQ_BANDS],
+    /// Playback speed / pitch multiplier (0.50..=1.50; Nightcore ~1.25).
+    pub speed: f32,
+    /// Dedicated 80 Hz low-shelf bass boost/cut in dB (-12..=12).
+    pub bass_db: f32,
+    /// Stereo reverb/echo wet mix (0.0..=1.0).
+    pub reverb: f32,
+    /// Adaptive RMS loudness normalization.
+    pub normalize_volume: bool,
 }
 
 impl Default for AudioSettings {
@@ -170,6 +386,13 @@ impl Default for AudioSettings {
             output_device: None,
             buffer_ahead_secs: 5,
             verbose_audio_logging: false,
+            eq_enabled: false,
+            eq_preset: EqPreset::Flat,
+            eq_bands_db: [0.0; EQ_BANDS],
+            speed: 1.0,
+            bass_db: 0.0,
+            reverb: 0.0,
+            normalize_volume: false,
         }
     }
 }
@@ -183,25 +406,88 @@ pub enum LyricsAlign {
     Right,
 }
 
+/// Lyrics sources, tried in the user's saved order. The first result with
+/// word timings wins; a line/plain result is kept only as fallback
+/// (DEC-0027).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LyricsProvider {
+    Lrclib,
+    Lastwave,
+    Amll,
+    YtMusic,
+}
+
+impl LyricsProvider {
+    pub const ALL: [LyricsProvider; 4] = [Self::Lrclib, Self::Lastwave, Self::Amll, Self::YtMusic];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Lrclib => "LRCLIB",
+            Self::Lastwave => "LastWave",
+            Self::Amll => "AMLL TTML",
+            Self::YtMusic => "YouTube Music",
+        }
+    }
+
+    pub fn hint(self) -> &'static str {
+        match self {
+            Self::Lrclib => "Open lyrics database; word sync when available",
+            Self::Lastwave => "Word-level timings, keyless",
+            Self::Amll => "Community TTML with word timings",
+            Self::YtMusic => "Official catalog lyrics by video id; text only",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LyricsSettings {
-    pub size: LyricsSize,
+    pub size: LyricsSizePct,
     /// How lyric lines are aligned in their column.
     pub align: LyricsAlign,
     pub word_by_word: bool,
     pub default_offset: f32,
     pub backdrop_blur: f32,
+    /// Sources tried top to bottom; empty means all in the default order.
+    pub providers: Vec<LyricsProvider>,
 }
 
 impl Default for LyricsSettings {
     fn default() -> Self {
         Self {
-            size: LyricsSize::Medium,
+            size: LyricsSizePct::default(),
             align: LyricsAlign::Left,
             word_by_word: true,
             default_offset: 0.0,
             backdrop_blur: 28.0,
+            providers: LyricsProvider::ALL.to_vec(),
+        }
+    }
+}
+
+/// Home page personalization: which shelves show and how adventurous the
+/// picks are. Picks are preference-based, never history-based.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HomePrefs {
+    pub show_quick_access: bool,
+    pub show_made_for_you: bool,
+    pub show_playlists: bool,
+    /// Maximum cards drawn per shelf (3..=6).
+    pub cards_per_shelf: u32,
+    /// 0 = stay close to your strongest saves, 1 = explore more.
+    pub variety: f32,
+}
+
+impl Default for HomePrefs {
+    fn default() -> Self {
+        Self {
+            show_quick_access: true,
+            show_made_for_you: true,
+            show_playlists: true,
+            cards_per_shelf: 6,
+            variety: 0.45,
         }
     }
 }
@@ -254,6 +540,7 @@ pub struct Settings {
     pub lyrics: LyricsSettings,
     pub storage: StorageSettings,
     pub system: SystemSettings,
+    pub home: HomePrefs,
     /// Last visited page folder value (for "remember page").
     pub last_page: usize,
     /// Last window size in points (for "remember window").
@@ -273,6 +560,7 @@ impl Default for Settings {
             lyrics: LyricsSettings::default(),
             storage: StorageSettings::default(),
             system: SystemSettings::default(),
+            home: HomePrefs::default(),
             last_page: 0,
             window_size: None,
             last_track_id: None,
@@ -282,21 +570,36 @@ impl Default for Settings {
 }
 
 impl Settings {
-    pub fn load(path: &Path) -> Self {
+    /// Load settings. Returns them plus a notice when a damaged file was
+    /// preserved and/or a backup was restored. A damaged file moves to
+    /// `settings.corrupt-<stamp>.json` (unique, never overwritten by a
+    /// later save), then the last good `.bak` is tried before defaults.
+    pub fn load(path: &Path) -> (Self, Option<String>) {
         let Ok(text) = std::fs::read_to_string(path) else {
-            return Self::default();
+            return (Self::default(), None);
         };
         match serde_json::from_str::<Self>(&text) {
             Ok(mut s) => {
                 s.migrate();
                 s.sanitize();
-                s
+                (s, None)
             }
             Err(_) => {
-                // Preserve the damaged file before a save can overwrite it.
+                let mut notice = "Settings file was damaged".to_string();
+                if let Some(corrupt) = crate::library::preserve_corrupt(path) {
+                    notice.push_str(&format!("; saved as {}", corrupt.display()));
+                }
                 let bak = path.with_extension("json.bak");
-                let _ = std::fs::copy(path, &bak);
-                Self::default()
+                if let Ok(bak_text) = std::fs::read_to_string(&bak) {
+                    if let Ok(mut s) = serde_json::from_str::<Self>(&bak_text) {
+                        s.migrate();
+                        s.sanitize();
+                        notice.push_str(" and restored from the backup");
+                        return (s, Some(notice));
+                    }
+                }
+                notice.push_str("; using defaults");
+                (Self::default(), Some(notice))
             }
         }
     }
@@ -318,27 +621,71 @@ impl Settings {
         self.appearance.ui_scale = self.appearance.ui_scale.clamp(90, 150);
         self.appearance.sidebar_width = self.appearance.sidebar_width.map(|w| w.clamp(48.0, 480.0));
         self.playback.default_volume = self.playback.default_volume.clamp(0.0, 1.0);
+        // Lyrics sources: dedupe keeping the user's order; an empty list
+        // means "all, in the default order".
+        let mut providers: Vec<LyricsProvider> = Vec::new();
+        for p in self.lyrics.providers.drain(..) {
+            if !providers.contains(&p) {
+                providers.push(p);
+            }
+        }
+        if providers.is_empty() {
+            providers = LyricsProvider::ALL.to_vec();
+        }
+        self.lyrics.providers = providers;
+        self.home.cards_per_shelf = self.home.cards_per_shelf.clamp(3, 6);
+        self.home.variety = if self.home.variety.is_finite() {
+            self.home.variety.clamp(0.0, 1.0)
+        } else {
+            0.45
+        };
         self.audio.buffer_ahead_secs = self.audio.buffer_ahead_secs.clamp(1, 30);
+        for db in &mut self.audio.eq_bands_db {
+            *db = if db.is_finite() {
+                db.clamp(EQ_MIN_DB, EQ_MAX_DB)
+            } else {
+                0.0
+            };
+        }
+        self.audio.speed = if self.audio.speed.is_finite() {
+            self.audio.speed.clamp(SPEED_MIN, SPEED_MAX)
+        } else {
+            1.0
+        };
+        self.audio.bass_db = if self.audio.bass_db.is_finite() {
+            self.audio.bass_db.clamp(EQ_MIN_DB, EQ_MAX_DB)
+        } else {
+            0.0
+        };
+        self.audio.reverb = if self.audio.reverb.is_finite() {
+            self.audio.reverb.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
         self.lyrics.default_offset = self.lyrics.default_offset.clamp(-5.0, 5.0);
+        self.appearance.seek_bar = self.appearance.seek_bar.sanitized();
         self.lyrics.backdrop_blur = self.lyrics.backdrop_blur.clamp(0.0, 60.0);
+        self.lyrics.size = self.lyrics.size.sanitized();
         self.storage.cache_cap_mb = self.storage.cache_cap_mb.clamp(64, 8192);
     }
 
-    /// Atomic-ish save that keeps the previous file as `.bak`.
-    pub fn save(&self, path: &Path) {
+    /// Atomic-ish save that keeps the previous file as `.bak`. Errors are
+    /// returned so the caller can surface them instead of losing data
+    /// silently.
+    pub fn save(&self, path: &Path) -> Result<(), String> {
         if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("create {}: {e}", parent.display()))?;
         }
-        let Ok(text) = serde_json::to_string_pretty(self) else {
-            return;
-        };
+        let text =
+            serde_json::to_string_pretty(self).map_err(|e| format!("serialize settings: {e}"))?;
         let tmp = path.with_extension("json.tmp");
-        if std::fs::write(&tmp, text).is_ok() {
-            if path.exists() {
-                let _ = std::fs::copy(path, path.with_extension("json.bak"));
-            }
-            let _ = std::fs::rename(&tmp, path);
+        std::fs::write(&tmp, text).map_err(|e| format!("write {}: {e}", tmp.display()))?;
+        if path.exists() {
+            let bak = path.with_extension("json.bak");
+            std::fs::copy(path, &bak).map_err(|e| format!("back up {}: {e}", bak.display()))?;
         }
+        std::fs::rename(&tmp, path).map_err(|e| format!("replace {}: {e}", path.display()))
     }
 }
 
@@ -369,19 +716,158 @@ mod tests {
         assert_eq!(s.playback.default_volume, 0.4);
         assert_eq!(s.audio.buffer_ahead_secs, 5, "new fields take defaults");
         assert_eq!(s.storage.cache_cap_mb, 512);
+        assert_eq!(
+            s.lyrics.providers,
+            LyricsProvider::ALL.to_vec(),
+            "missing lyrics sources default to all"
+        );
+        assert_eq!(
+            s.appearance.seek_bar,
+            SeekBarSettings::default(),
+            "missing seek bar settings take defaults"
+        );
     }
 
     #[test]
-    fn corrupt_file_is_backed_up() {
+    fn seek_bar_settings_roundtrip_and_sanitize() {
+        // Defaults are the Material 3 Expressive look.
+        let d = SeekBarSettings::default();
+        assert_eq!(d.style, SeekBarStyle::M3Expressive);
+        assert_eq!(d.thumb, SeekThumbStyle::Pill);
+        assert!(d.is_wavy() && d.uses_gap());
+        assert!(!SeekBarSettings {
+            style: SeekBarStyle::Classic,
+            ..d
+        }
+        .is_wavy());
+        assert!(!SeekBarSettings {
+            style: SeekBarStyle::Classic,
+            ..d
+        }
+        .uses_gap());
+
+        // Every enum variant round-trips through JSON.
+        for style in [
+            SeekBarStyle::Classic,
+            SeekBarStyle::M3,
+            SeekBarStyle::M3Wavy,
+            SeekBarStyle::M3Expressive,
+            SeekBarStyle::M3Dotted,
+        ] {
+            let s = SeekBarSettings {
+                style,
+                ..SeekBarSettings::default()
+            };
+            let text = serde_json::to_string(&s).unwrap();
+            let back: SeekBarSettings = serde_json::from_str(&text).unwrap();
+            assert_eq!(back.style, style, "style round-trip via {text}");
+        }
+        for thumb in [
+            SeekThumbStyle::Pill,
+            SeekThumbStyle::Circle,
+            SeekThumbStyle::Hidden,
+        ] {
+            let s = SeekBarSettings {
+                thumb,
+                ..SeekBarSettings::default()
+            };
+            let text = serde_json::to_string(&s).unwrap();
+            let back: SeekBarSettings = serde_json::from_str(&text).unwrap();
+            assert_eq!(back.thumb, thumb, "thumb round-trip via {text}");
+        }
+
+        // Out-of-range and non-finite values clamp in sanitize().
+        let mut s = Settings::default();
+        s.appearance.seek_bar = SeekBarSettings {
+            amplitude: 99.0,
+            wavelength: 1.0,
+            speed: f32::NAN,
+            thickness: 0.0,
+            thumb_gap: -3.0,
+            ..SeekBarSettings::default()
+        };
+        s.sanitize();
+        let sb = s.appearance.seek_bar;
+        assert_eq!(sb.amplitude, 6.0);
+        assert_eq!(sb.wavelength, 16.0);
+        assert_eq!(sb.speed, 1.2, "NaN speed falls back to the default");
+        assert_eq!(sb.thickness, 2.0);
+        assert_eq!(sb.thumb_gap, 0.0);
+
+        // Full-settings round-trip preserves a customized seek bar.
+        let mut s = Settings::default();
+        s.appearance.seek_bar = SeekBarSettings {
+            style: SeekBarStyle::M3Dotted,
+            thumb: SeekThumbStyle::Hidden,
+            amplitude: 5.0,
+            speed: 0.0,
+            stop_dot: false,
+            ..SeekBarSettings::default()
+        };
+        let text = serde_json::to_string(&s).unwrap();
+        let back: Settings = serde_json::from_str(&text).unwrap();
+        assert_eq!(back.appearance.seek_bar, s.appearance.seek_bar);
+    }
+
+    #[test]
+    fn old_lyrics_size_names_migrate_to_percent() {
+        // Old enum strings load as the equivalent percentage.
+        let old: Settings = serde_json::from_str(r#"{"lyrics":{"size":"large"}}"#).unwrap();
+        assert_eq!(old.lyrics.size, LyricsSizePct(86));
+        let old: Settings = serde_json::from_str(r#"{"lyrics":{"size":"extra_large"}}"#).unwrap();
+        assert_eq!(old.lyrics.size, LyricsSizePct(100));
+        // Numbers are percentages, clamped on load.
+        let num: Settings = serde_json::from_str(r#"{"lyrics":{"size":42}}"#).unwrap();
+        assert_eq!(num.lyrics.size, LyricsSizePct(42));
+        let num: Settings = serde_json::from_str(r#"{"lyrics":{"size":0}}"#).unwrap();
+        assert_eq!(num.lyrics.size, LyricsSizePct(1));
+        // Saved back as a plain number.
+        let text = serde_json::to_string(&Settings::default()).unwrap();
+        assert!(text.contains("\"size\":71"));
+    }
+
+    #[test]
+    fn lyrics_provider_order_roundtrip_and_sanitize() {
+        let mut s = Settings::default();
+        s.lyrics.providers = vec![
+            LyricsProvider::Amll,
+            LyricsProvider::Lrclib,
+            LyricsProvider::Lrclib,
+        ];
+        s.sanitize();
+        assert_eq!(
+            s.lyrics.providers,
+            vec![LyricsProvider::Amll, LyricsProvider::Lrclib],
+            "deduped, user order kept"
+        );
+        let text = serde_json::to_string(&s).unwrap();
+        let back: Settings = serde_json::from_str(&text).unwrap();
+        assert_eq!(back.lyrics.providers, s.lyrics.providers);
+        // An empty selection means all sources (never "lyrics disabled").
+        s.lyrics.providers.clear();
+        s.sanitize();
+        assert_eq!(s.lyrics.providers, LyricsProvider::ALL.to_vec());
+    }
+
+    #[test]
+    fn corrupt_file_is_preserved_across_saves() {
         let dir = std::env::temp_dir().join(format!("oopylo-settings-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("settings.json");
         std::fs::write(&path, "{nope").unwrap();
-        let s = Settings::load(&path);
+        let (s, notice) = Settings::load(&path);
         assert_eq!(s, Settings::default());
-        let bak = path.with_extension("json.bak");
-        assert_eq!(std::fs::read_to_string(&bak).unwrap(), "{nope");
+        assert!(notice.unwrap_or_default().contains("damaged"));
+        // Two saves must not destroy the preserved original.
+        s.save(&path).unwrap();
+        s.save(&path).unwrap();
+        let corrupt = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .find(|e| e.file_name().to_string_lossy().contains("corrupt"))
+            .expect("damaged settings kept under a unique name");
+        assert_eq!(std::fs::read_to_string(corrupt.path()).unwrap(), "{nope");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -396,8 +882,8 @@ mod tests {
         s.sanitize();
         assert_eq!(s.appearance.ui_scale, 150);
         assert_eq!(s.audio.buffer_ahead_secs, 30);
-        s.save(&path);
-        let back = Settings::load(&path);
+        s.save(&path).unwrap();
+        let (back, _) = Settings::load(&path);
         assert_eq!(back.appearance.ui_scale, 150);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -411,5 +897,26 @@ mod tests {
         // Multibyte input must not panic (it used to slice mid-char).
         assert_eq!(parse_hex("aééx"), None);
         assert_eq!(parse_hex("#日本語"), None);
+    }
+
+    #[test]
+    fn eq_roundtrip_and_sanitize() {
+        let mut s = Settings::default();
+        s.audio.eq_enabled = true;
+        s.audio.eq_preset = EqPreset::Custom;
+        s.audio.eq_bands_db[0] = 99.0;
+        s.audio.eq_bands_db[9] = -99.0;
+        s.audio.eq_bands_db[4] = f32::NAN;
+        s.audio.normalize_volume = true;
+        s.sanitize();
+        assert_eq!(s.audio.eq_bands_db[0], EQ_MAX_DB);
+        assert_eq!(s.audio.eq_bands_db[9], EQ_MIN_DB);
+        assert_eq!(s.audio.eq_bands_db[4], 0.0);
+        let text = serde_json::to_string(&s).unwrap();
+        let back: Settings = serde_json::from_str(&text).unwrap();
+        assert!(back.audio.eq_enabled);
+        assert_eq!(back.audio.eq_preset, EqPreset::Custom);
+        assert!(back.audio.normalize_volume);
+        assert_eq!(back.audio.eq_bands_db, s.audio.eq_bands_db);
     }
 }

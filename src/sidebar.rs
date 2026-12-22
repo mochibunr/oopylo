@@ -1,9 +1,7 @@
 use rust_glass::prelude::*;
 
-use crate::rows::{
-    draw_clock_icon, draw_repeat_glyph, draw_shuffle_glyph, plain_icon_button, seek_line, truncate,
-};
-use crate::theme::Palette;
+use crate::rows::{draw_clock_icon, plain_icon_button};
+use crate::theme::{self, Palette};
 use crate::{
     OopyloApp, F_DOWNLOADS, F_FAVORITES, F_HISTORY, F_HOME, F_LYRICS, F_NOWPLAYING,
     F_PLAYLIST_BASE, F_QUEUE, F_SEARCH, F_SETTINGS,
@@ -41,14 +39,15 @@ fn nav_row(ui: &mut Ui, label: &str, selected: bool, openness: f32, highlight: b
     let w = ui.available_width();
     let resp = ui.allocate_response(vec2(w, row_h), Sense::Click);
     let r = resp.rect;
-    let style = TextStyle::new(13.0).weight(if selected {
+    let style = TextStyle::new(theme::TYPE_13).weight(if selected {
         Weight::Semibold
     } else {
         Weight::Regular
     });
     // Labels truncate to the available width and fade with the collapse.
-    let max_chars = ((r.width() - 48.0) / 6.2).clamp(4.0, 40.0) as usize;
-    let l = ui.layout_text(&truncate(label, max_chars), &style);
+    // Measured width, so CJK labels stop at the edge instead of clipping.
+    let label_text = crate::rows::fit_text(ui, label, &style, (r.width() - 48.0).max(16.0));
+    let l = ui.layout_text(&label_text, &style);
     let mut p = ui.painter();
     if highlight {
         // Pinned-row (Settings) selection: the same morphing highlight the
@@ -112,20 +111,31 @@ fn playlist_row(
 ) -> Response {
     let pal = Palette::new(ui.ctx.theme.dark, ui.ctx.theme.accent);
     let w = ui.available_width();
-    let resp = ui.allocate_response(vec2(w, 28.0), Sense::Click);
+    // Same morph as the nav rows: taller in the rail, art sliding to center.
+    let compact = 1.0 - openness;
+    let row_h = 28.0 + 12.0 * compact;
+    let resp = ui.allocate_response(vec2(w, row_h), Sense::Click);
     let r = resp.rect;
-    let style = TextStyle::new(13.0).weight(if selected {
+    let style = TextStyle::new(theme::TYPE_13).weight(if selected {
         Weight::Semibold
     } else {
         Weight::Regular
     });
-    let max_chars = ((w - 48.0) / 6.2).clamp(6.0, 40.0) as usize;
-    let l = ui.layout_text(&truncate(name, max_chars), &style);
+    let name_text = crate::rows::fit_text(ui, name, &style, (w - 48.0).max(16.0));
+    let l = ui.layout_text(&name_text, &style);
     let mut p = ui.painter();
     if resp.hovered() && !selected {
         p.fill(r, Corner::Radius(8.0), pal.hover);
     }
-    let art_rect = rect(r.min.x + 4.0, r.center().y - 10.0, 20.0, 20.0);
+    let art_size = 20.0 + 4.0 * compact;
+    let left_cx = r.min.x + 14.0;
+    let art_cx = r.center().x + (left_cx - r.center().x) * openness;
+    let art_rect = rect(
+        art_cx - art_size / 2.0,
+        r.center().y - art_size / 2.0,
+        art_size,
+        art_size,
+    );
     match art {
         Some(id) => {
             p.image(
@@ -163,6 +173,12 @@ impl OopyloApp {
         // on this one number, so the content collapses with the panel
         // instead of vanishing at the end.
         let openness = ((side.width() - crate::RAIL_W) / 88.0).clamp(0.0, 1.0);
+        // Rail-player transport guards, matching the floating bar: prev/
+        // next stay disabled (dimmed) when there is nowhere to go, and a
+        // failed track offers Retry in place of shuffle/repeat.
+        let can_prev = self.can_go_previous();
+        let can_next = self.can_go_next();
+        let show_retry = self.show_retry();
         let mut playlist_clicked: Option<usize> = None;
         let mut new_playlist = false;
         let mut nav_clicked: Option<usize> = None;
@@ -172,18 +188,26 @@ impl OopyloApp {
         let mut vp_prev = false;
         let mut vp_shuffle = false;
         let mut vp_repeat = false;
+        let mut vp_retry = false;
         let mut vp_seek_live: Option<f32> = None;
         let mut vp_seek_req: Option<f32> = None;
 
         Panel::new("side", side)
-            .material(Material::THICK)
+            .material(theme::panel_material(self.settings.appearance.style, &pal))
             .corner(Corner::Radius(14.0))
             .show(ctx, |ui| {
+                // Zero implicit gaps: body_h below is computed
+                // arithmetically, and the framework's default inter-widget
+                // spacing (not accounted there) is what pushed the pinned
+                // Settings row past the panel's bottom edge. Every gap
+                // from here down is an explicit `ui.space`.
+                ui.spacing = 0.0;
                 // Search field: only when there is room for it; fades with
                 // the panel instead of clipping abruptly.
                 if openness > 0.3 {
                     ui.opacity = ((openness - 0.3) / 0.7).clamp(0.0, 1.0);
                     ui.horizontal(|ui| {
+                        ui.spacing = 2.0;
                         let clear_w = if self.query.is_empty() { 0.0 } else { 24.0 };
                         let w = (ui.available_width() - clear_w - 2.0).max(40.0);
                         let sresp = ui.add(TextEdit::new(&mut self.query).hint("Search").width(w));
@@ -229,7 +253,7 @@ impl OopyloApp {
                     0.0
                 };
                 let body_h =
-                    (ui.available_height() - 4.0 - settings_h - 2.0 - RAIL_PLAYER_H * rail_zone_t)
+                    (ui.available_height() - 4.0 - settings_h - 8.0 - RAIL_PLAYER_H * rail_zone_t)
                         .max(0.0);
                 // Entries are painted first, then one sliding highlight is
                 // drawn over the selected row's animated position.
@@ -349,6 +373,9 @@ impl OopyloApp {
                 if resp.clicked() {
                     nav_clicked = Some(F_SETTINGS);
                 }
+                // Breathing room below the pinned row so its highlight
+                // clears the panel's rounded bottom corner.
+                ui.space(6.0);
 
                 // Vertical player: in the settled rail the horizontal
                 // capsule is replaced by a stacked player filling the
@@ -402,18 +429,19 @@ impl OopyloApp {
                         }
                     });
                     ui.space(6.0);
-                    // Title + artist, centered and truncated to the rail.
-                    let max_chars = ((content_w - 2.0) / 4.8).clamp(5.0, 14.0) as usize;
+                    // Title + artist, centered and fitted to the rail by
+                    // measured width (CJK-safe).
+                    let title_style = TextStyle::new(theme::TYPE_11).weight(Weight::Semibold);
+                    let artist_style = TextStyle::new(theme::TYPE_11);
+                    let text_w = (content_w - 2.0).max(16.0);
                     let title_text = cur
                         .as_ref()
-                        .map(|t| truncate(&t.title, max_chars))
+                        .map(|t| crate::rows::fit_text(ui, &t.title, &title_style, text_w))
                         .unwrap_or_else(|| "No track".to_string());
                     let artist_text = cur
                         .as_ref()
-                        .map(|t| truncate(&t.artist, max_chars))
+                        .map(|t| crate::rows::fit_text(ui, &t.artist, &artist_style, text_w))
                         .unwrap_or_default();
-                    let title_style = TextStyle::new(11.0).weight(Weight::Semibold);
-                    let artist_style = TextStyle::new(10.0);
                     let tl = ui.layout_text(&title_text, &title_style);
                     let al = ui.layout_text(&artist_text, &artist_style);
                     let text_resp = ui.allocate_response(vec2(content_w, 29.0), Sense::Click);
@@ -444,13 +472,20 @@ impl OopyloApp {
                     ui.space(6.0);
                     // Seek strip + elapsed/total row.
                     ui.horizontal_centered(|ui| {
-                        let seek = seek_line(ui, &mut self.seek_secs, dur, content_w);
+                        let sctx = self.seek_ctx(pal.calm);
+                        let seek = crate::seek_bar::seek_line(
+                            ui,
+                            &pal,
+                            &mut self.seek_secs,
+                            dur,
+                            content_w,
+                            22.0,
+                            false,
+                            &sctx,
+                        );
                         self.seek_dragging = seek.dragging;
-                        if let Some(s) = seek.live {
-                            if (s - self.last_scrub_seek).abs() >= 2.0 {
-                                vp_seek_live = Some(s);
-                            }
-                        }
+                        vp_seek_live =
+                            crate::player_ui::throttle_seek(self.last_scrub_seek, seek.live);
                         if let Some(s) = seek.released {
                             vp_seek_req = Some(s);
                         }
@@ -473,118 +508,96 @@ impl OopyloApp {
                         });
                     }
                     ui.space(8.0);
-                    // Play / pause: the one big, easy target.
+                    // Play / pause: the one big, easy target (shared
+                    // morph button; dimmed + disabled with no track).
                     ui.horizontal_centered(|ui| {
-                        let has = cur.is_some();
-                        let b = plain_icon_button(
+                        let motion = self.motion();
+                        let b = crate::player_ui::play_button(
                             ui,
-                            vec2(36.0, 36.0),
-                            if playing { "Pause" } else { "Play" },
-                            |p, c, hov, held| {
-                                let col = if !has {
-                                    pal.text_tertiary.alpha(0.4)
-                                } else if hov || held {
-                                    pal.accent.alpha(0.85)
-                                } else {
-                                    pal.accent
-                                };
-                                p.fill(
-                                    rect(c.x - 18.0, c.y - 18.0, 36.0, 36.0),
-                                    Corner::Circular(18.0),
-                                    col,
-                                );
-                                p.icon(
-                                    c,
-                                    16.0,
-                                    if playing { Icon::Pause } else { Icon::Play },
-                                    pal.on_accent,
-                                );
-                            },
+                            &pal,
+                            &motion,
+                            "rail-play-morph",
+                            playing,
+                            cur.is_some(),
+                            36.0,
+                            36.0,
                         );
-                        if b.clicked() && has {
+                        if b.clicked() {
                             vp_play = true;
                         }
                     });
                     ui.space(4.0);
-                    // Previous / next.
+                    // Previous / next (shared guarded step buttons).
                     let pair_btn = (content_w / 2.0).floor().clamp(18.0, 28.0);
                     ui.horizontal_centered(|ui| {
-                        let tint = |hov: bool, held: bool| {
-                            if hov || held {
-                                pal.text_primary
-                            } else {
-                                pal.text_secondary
-                            }
-                        };
-                        let prev = plain_icon_button(
+                        if crate::player_ui::step_button(
                             ui,
-                            vec2(pair_btn, 28.0),
+                            &pal,
+                            can_prev,
+                            Icon::Backward,
                             "Previous",
-                            |p, c, hov, held| {
-                                p.icon(c, 16.0, Icon::Backward, tint(hov, held));
-                            },
-                        );
-                        if prev.clicked() {
+                            pair_btn,
+                            16.0,
+                        )
+                        .clicked()
+                        {
                             vp_prev = true;
                         }
-                        let next =
-                            plain_icon_button(ui, vec2(pair_btn, 28.0), "Next", |p, c, hov, held| {
-                                p.icon(c, 16.0, Icon::Forward, tint(hov, held));
-                            });
-                        if next.clicked() {
+                        if crate::player_ui::step_button(
+                            ui,
+                            &pal,
+                            can_next,
+                            Icon::Forward,
+                            "Next",
+                            pair_btn,
+                            16.0,
+                        )
+                        .clicked()
+                        {
                             vp_next = true;
                         }
                     });
                     ui.space(4.0);
-                    // Shuffle / repeat (with the repeat-one badge).
-                    ui.horizontal_centered(|ui| {
-                        let one_layout =
-                            ui.layout_text("1", &TextStyle::new(8.0).weight(Weight::Semibold));
-                        let sh = plain_icon_button(
-                            ui,
-                            vec2(pair_btn, 28.0),
-                            "Shuffle",
-                            |p, c, hov, held| {
-                                let col = if self.library.shuffle {
-                                    pal.accent
-                                } else if hov || held {
-                                    pal.text_primary
-                                } else {
-                                    pal.text_tertiary
-                                };
-                                draw_shuffle_glyph(p, c, 15.0, col);
-                            },
-                        );
-                        if sh.clicked() {
-                            vp_shuffle = true;
-                        }
-                        let rp =
-                            plain_icon_button(ui, vec2(pair_btn, 28.0), "Repeat", |p, c, hov, held| {
-                                let col = if self.library.repeat || self.library.repeat_all {
-                                    pal.accent
-                                } else if hov || held {
-                                    pal.text_primary
-                                } else {
-                                    pal.text_tertiary
-                                };
-                                draw_repeat_glyph(p, c, 15.0, col);
-                                if self.library.repeat {
-                                    let br = rect(c.x + 3.0, c.y + 2.0, 9.0, 9.0);
-                                    p.fill(br, Corner::Radius(3.0), pal.accent);
-                                    p.text(
-                                        vec2(
-                                            br.center().x - one_layout.size.x / 2.0,
-                                            br.center().y - one_layout.size.y / 2.0,
-                                        ),
-                                        &one_layout,
-                                        pal.on_accent,
-                                    );
-                                }
-                            });
-                        if rp.clicked() {
-                            vp_repeat = true;
-                        }
-                    });
+                    if show_retry {
+                        // Failed playback: Retry takes this row (same
+                        // height, so the reserved rail zone never grows
+                        // and nothing clips) while shuffle/repeat pause.
+                        ui.horizontal_centered(|ui| {
+                            if ui.add(Button::new("Retry").small().prominent()).clicked() {
+                                vp_retry = true;
+                            }
+                        });
+                    } else {
+                        // Shuffle / repeat (shared buttons, repeat-one
+                        // badge included).
+                        ui.horizontal_centered(|ui| {
+                            let view = crate::player_ui::TransportView {
+                                shuffle: self.library.shuffle,
+                                repeat_active: self.library.repeat || self.library.repeat_all,
+                                repeat_one: self.library.repeat,
+                                can_prev,
+                                can_next,
+                                has_current: cur.is_some(),
+                                playing,
+                            };
+                            if crate::player_ui::shuffle_button(
+                                ui,
+                                &pal,
+                                view.shuffle,
+                                pair_btn,
+                                15.0,
+                            )
+                            .clicked()
+                            {
+                                vp_shuffle = true;
+                            }
+                            if crate::player_ui::repeat_button(ui, &pal, &view, pair_btn, 15.0)
+                                .clicked()
+                            {
+                                vp_repeat = true;
+                            }
+                        });
+                    }
                     ui.space(6.0);
                     ui.opacity = 1.0;
                 }
@@ -597,7 +610,18 @@ impl OopyloApp {
             self.folder = F_PLAYLIST_BASE + i;
         }
         if new_playlist {
-            let name = format!("Playlist {}", self.library.playlists.len() + 1);
+            // First free number: deleting "Playlist 2" must not make the
+            // next new one collide with an existing name.
+            let mut n = self.library.playlists.len() + 1;
+            while self
+                .library
+                .playlists
+                .iter()
+                .any(|p| p.name == format!("Playlist {n}"))
+            {
+                n += 1;
+            }
+            let name = format!("Playlist {n}");
             self.library.playlists.push(crate::library::Playlist {
                 name,
                 tracks: Vec::new(),
@@ -608,6 +632,9 @@ impl OopyloApp {
         // Vertical rail player actions.
         if vp_play {
             self.toggle_playback();
+        }
+        if vp_retry {
+            self.retry_failed_track();
         }
         if vp_next {
             self.next_track(true);
@@ -621,25 +648,7 @@ impl OopyloApp {
         if vp_repeat {
             self.cycle_repeat();
         }
-        if let Some(s) = vp_seek_live {
-            self.last_scrub_seek = s;
-            if self.transport.state != crate::transport::Transport::Ended {
-                let _ = self
-                    .audio
-                    .seek(std::time::Duration::from_secs_f32(s.max(0.0)));
-            }
-        }
-        if vp_seek_req.is_some() {
-            self.last_scrub_seek = 0.0;
-        }
-        if let Some(s) = vp_seek_req {
-            let d = std::time::Duration::from_secs_f32(s.max(0.0));
-            if self.transport.state == crate::transport::Transport::Ended {
-                self.seek_ended(d);
-            } else if let Err(e) = self.audio.seek(d) {
-                self.status = e;
-            }
-        }
+        crate::player_ui::apply_seek(self, vp_seek_live, vp_seek_req);
     }
 
     fn nav_items(&self) -> [(usize, &'static str); 5] {

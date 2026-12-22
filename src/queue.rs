@@ -59,6 +59,8 @@ mod tests {
             title: id.to_string(),
             artist: "A".to_string(),
             album: None,
+            album_id: None,
+            artist_id: None,
             duration: None,
             duration_secs: None,
             artwork: None,

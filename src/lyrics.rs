@@ -5,9 +5,7 @@ use rust_glass::prelude::*;
 use rust_glass::text::TextLayout;
 use rust_glass::widgets::scroll::{scroll_offset, set_scroll_offset};
 
-use crate::rows::{
-    draw_repeat_glyph, draw_shuffle_glyph, plain_icon_button, seek_line, RowAction, RowKind,
-};
+use crate::rows::{plain_icon_button, RowAction, RowKind};
 use crate::track::{format_time, LyricLine, LyricsData};
 use crate::transport::Transport;
 use crate::views::empty_state;
@@ -191,16 +189,12 @@ impl OopyloApp {
                 dim
             }
         };
-        let playing = matches!(self.transport.state, Transport::Playing | Transport::Buffering);
+        let playing = matches!(
+            self.transport.state,
+            Transport::Playing | Transport::Buffering
+        );
         let repeat_active = self.library.repeat || self.library.repeat_all;
         let repeat_one = self.library.repeat;
-        let repeat_tip = if self.library.repeat {
-            "Repeat: one"
-        } else if self.library.repeat_all {
-            "Repeat: all"
-        } else {
-            "Repeat: off"
-        };
         let mut act_prev = false;
         let mut act_toggle = false;
         let mut act_next = false;
@@ -259,73 +253,60 @@ impl OopyloApp {
                     volume_changed = true;
                 }
             });
-            let sh = plain_icon_button(ui, vec2(30.0, 30.0), "Shuffle", |p, c, hov, held| {
-                draw_shuffle_glyph(p, c, 17.0, tint(self.library.shuffle, hov, held));
-            });
-            if sh.clicked() {
+            // Shared transport buttons, tinted through a palette clone
+            // whose text roles follow the artwork backdrop (white on
+            // dark art) instead of the theme, like the volume/queue
+            // buttons framing this row.
+            let view = crate::player_ui::TransportView {
+                shuffle: self.library.shuffle,
+                repeat_active,
+                repeat_one,
+                can_prev,
+                can_next,
+                has_current,
+                playing,
+            };
+            let mut tpal = pal;
+            tpal.text_primary = base;
+            tpal.text_secondary = dim;
+            tpal.text_tertiary = dim;
+            if crate::player_ui::shuffle_button(ui, &tpal, view.shuffle, 30.0, 17.0).clicked() {
                 act_shuffle = true;
             }
-            ui.add_enabled(can_prev, |ui| {
-                let r = plain_icon_button(ui, vec2(30.0, 30.0), "Previous", |p, c, hov, held| {
-                    p.icon(c, 17.0, Icon::Backward, tint(false, hov, held));
-                });
-                if r.clicked() {
-                    act_prev = true;
-                }
-            });
-            ui.add_enabled(has_current, |ui| {
-                let r = plain_icon_button(
-                    ui,
-                    vec2(36.0, 36.0),
-                    if playing { "Pause" } else { "Play" },
-                    |p, c, hov, held| {
-                        let bg = if hov || held {
-                            pal.accent.fade(0.88)
-                        } else {
-                            pal.accent
-                        };
-                        p.fill(
-                            rect(c.x - 16.0, c.y - 16.0, 32.0, 32.0),
-                            Corner::Circular(16.0),
-                            bg,
-                        );
-                        p.icon(
-                            c,
-                            15.0,
-                            if playing { Icon::Pause } else { Icon::Play },
-                            pal.on_accent,
-                        );
-                    },
-                );
-                if r.clicked() {
-                    act_toggle = true;
-                }
-            });
-            ui.add_enabled(can_next, |ui| {
-                let r = plain_icon_button(ui, vec2(30.0, 30.0), "Next", |p, c, hov, held| {
-                    p.icon(c, 17.0, Icon::Forward, tint(false, hov, held));
-                });
-                if r.clicked() {
-                    act_next = true;
-                }
-            });
-            let one_layout = ui.layout_text("1", &TextStyle::new(8.0).weight(Weight::Semibold));
-            let rp = plain_icon_button(ui, vec2(30.0, 30.0), repeat_tip, |p, c, hov, held| {
-                draw_repeat_glyph(p, c, 17.0, tint(repeat_active, hov, held));
-                if repeat_one {
-                    let br = rect(c.x + 3.0, c.y + 2.0, 9.0, 9.0);
-                    p.fill(br, Corner::Radius(3.0), pal.accent);
-                    p.text(
-                        vec2(
-                            br.center().x - one_layout.size.x / 2.0,
-                            br.center().y - one_layout.size.y / 2.0,
-                        ),
-                        &one_layout,
-                        pal.on_accent,
-                    );
-                }
-            });
-            if rp.clicked() {
+            if crate::player_ui::step_button(
+                ui,
+                &tpal,
+                can_prev,
+                Icon::Backward,
+                "Previous",
+                30.0,
+                17.0,
+            )
+            .clicked()
+            {
+                act_prev = true;
+            }
+            let motion = self.motion();
+            if crate::player_ui::play_button(
+                ui,
+                &tpal,
+                &motion,
+                "lyrics-play-morph",
+                playing,
+                has_current,
+                36.0,
+                32.0,
+            )
+            .clicked()
+            {
+                act_toggle = true;
+            }
+            if crate::player_ui::step_button(ui, &tpal, can_next, Icon::Forward, "Next", 30.0, 17.0)
+                .clicked()
+            {
+                act_next = true;
+            }
+            if crate::player_ui::repeat_button(ui, &tpal, &view, 30.0, 17.0).clicked() {
                 act_repeat = true;
             }
             let q = plain_icon_button(ui, vec2(30.0, 30.0), "Queue", |p, c, hov, held| {
@@ -337,21 +318,29 @@ impl OopyloApp {
         });
         ui.space(2.0);
         ui.horizontal_centered(|ui| {
-            ui.caption(&format_time(self.seek_secs as u32));
+            // Secondary, not tertiary: these sit on the dark artwork
+            // backdrop where tertiary was hard to read.
+            ui.secondary(&format_time(self.seek_secs as u32));
             ui.space(6.0);
             let w = (width - 100.0).clamp(120.0, 420.0);
-            let seek = seek_line(ui, &mut self.seek_secs, dur, w);
+            let sctx = self.seek_ctx(pal.calm);
+            let seek = crate::seek_bar::seek_line(
+                ui,
+                &pal,
+                &mut self.seek_secs,
+                dur,
+                w,
+                22.0,
+                false,
+                &sctx,
+            );
             self.seek_dragging = seek.dragging;
-            if let Some(s) = seek.live {
-                if (s - self.last_scrub_seek).abs() >= 2.0 {
-                    seek_live = Some(s);
-                }
-            }
+            seek_live = crate::player_ui::throttle_seek(self.last_scrub_seek, seek.live);
             if let Some(s) = seek.released {
                 seek_req = Some(s);
             }
             ui.space(6.0);
-            ui.caption(&format_time(dur as u32));
+            ui.secondary(&format_time(dur as u32));
         });
         ui.opacity = 1.0;
         if toggle_mute {
@@ -390,23 +379,7 @@ impl OopyloApp {
                 self.folder = crate::F_QUEUE;
             }
         }
-        if let Some(s) = seek_live {
-            self.last_scrub_seek = s;
-            if self.transport.state != Transport::Ended {
-                let _ = self.audio.seek(Duration::from_secs_f32(s.max(0.0)));
-            }
-        }
-        if seek_req.is_some() {
-            self.last_scrub_seek = 0.0;
-        }
-        if let Some(s) = seek_req {
-            let d = Duration::from_secs_f32(s.max(0.0));
-            if self.transport.state == Transport::Ended {
-                self.seek_ended(d);
-            } else if let Err(e) = self.audio.seek(d) {
-                self.status = e;
-            }
-        }
+        crate::player_ui::apply_seek(self, seek_live, seek_req);
     }
 
     /// Big artwork + title/artist/album beside the lyrics column.
@@ -568,14 +541,24 @@ impl OopyloApp {
                     for qi in start..self.library.queue.len() {
                         let top_y = ui.next_pos().y;
                         self.queue_centers.push((qi, top_y + 15.0));
-                        let drop_above = matches!(drag_preview, Some((from, to)) if to == qi && to < from);
-                        let drop_below = matches!(drag_preview, Some((from, to)) if to == qi && to > from);
+                        let drop_above =
+                            matches!(drag_preview, Some((from, to)) if to == qi && to < from);
+                        let drop_below =
+                            matches!(drag_preview, Some((from, to)) if to == qi && to > from);
                         if drop_above {
                             let x0 = ui.next_pos().x;
                             let w = ui.available_width();
                             let mut p = ui.painter();
-                            p.fill(rect(x0 + 6.0, top_y - 1.0, (w - 12.0).max(20.0), 2.0), Corner::Circular(1.0), pal.accent);
-                            p.fill(rect(x0 + 2.0, top_y - 3.5, 6.0, 6.0), Corner::Circular(3.0), pal.accent);
+                            p.fill(
+                                rect(x0 + 6.0, top_y - 1.0, (w - 12.0).max(20.0), 2.0),
+                                Corner::Circular(1.0),
+                                pal.accent,
+                            );
+                            p.fill(
+                                rect(x0 + 2.0, top_y - 3.5, 6.0, 6.0),
+                                Corner::Circular(3.0),
+                                pal.accent,
+                            );
                         }
                         let is_dragged = self.drag_idx == Some(qi);
                         if is_dragged {
@@ -749,8 +732,16 @@ impl OopyloApp {
                             let x0 = ui.next_pos().x;
                             let w = ui.available_width();
                             let mut p = ui.painter();
-                            p.fill(rect(x0 + 6.0, bot_y - 1.0, (w - 12.0).max(20.0), 2.0), Corner::Circular(1.0), pal.accent);
-                            p.fill(rect(x0 + 2.0, bot_y - 3.5, 6.0, 6.0), Corner::Circular(3.0), pal.accent);
+                            p.fill(
+                                rect(x0 + 6.0, bot_y - 1.0, (w - 12.0).max(20.0), 2.0),
+                                Corner::Circular(1.0),
+                                pal.accent,
+                            );
+                            p.fill(
+                                rect(x0 + 2.0, bot_y - 3.5, 6.0, 6.0),
+                                Corner::Circular(3.0),
+                                pal.accent,
+                            );
                         }
                         if !row_hovered && self.hover_key == Some(key) {
                             self.hover_key = None;
@@ -783,7 +774,7 @@ impl OopyloApp {
             ui.space(top);
             ui.horizontal_centered(|ui| {
                 ui.spinner();
-                ui.label("Finding lyrics...");
+                ui.label("Finding lyrics…");
             });
             return;
         }
@@ -1136,18 +1127,10 @@ impl OopyloApp {
                         }
                         y += row_h;
                     }
-                    // Inactive lines blur with distance (cheap text smear:
-                    // blur the line's own band after painting it).
-                    if !is_cur {
-                        let blur_r = (dist_of(i) as f32 * 1.4).min(4.0) * text_scale;
-                        if blur_r > 0.4 {
-                            p.blur(
-                                rect(r.min.x + margin - 6.0, r.min.y, text_w + 12.0, lay.height),
-                                Corner::Radius(6.0),
-                                blur_r,
-                            );
-                        }
-                    }
+                    // Inactive lines fade with distance via `alpha` above.
+                    // (A per-line blur band used to be painted here; its
+                    // rounded-rect edges showed as boxy bands behind the
+                    // text, so distance is carried by opacity alone.)
                     if resp.clicked() {
                         seek_target = Some(line.start);
                     }
@@ -1203,9 +1186,7 @@ impl OopyloApp {
             crate::settings::LyricsAlign::Center => {
                 base_x + ((text_w - span) / 2.0).max(0.0) + dot_d / 2.0
             }
-            crate::settings::LyricsAlign::Right => {
-                base_x + (text_w - span).max(0.0) + dot_d / 2.0
-            }
+            crate::settings::LyricsAlign::Right => base_x + (text_w - span).max(0.0) + dot_d / 2.0,
         };
         let mut p = ui.painter();
         for i in 0..3 {

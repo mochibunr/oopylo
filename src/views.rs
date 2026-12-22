@@ -4,6 +4,7 @@ use rust_glass::prelude::*;
 
 use crate::library::HistoryEntry;
 use crate::rows::{plain_icon_button, track_row, RowAction, RowKind};
+use crate::theme::Palette;
 use crate::track::TrackItem;
 
 pub enum ViewOutcome {
@@ -17,6 +18,36 @@ pub(crate) fn row_key(kind: RowKind, idx: usize, video_id: &str) -> u64 {
         h = h.wrapping_mul(0x0000_0100_0000_01b3);
     }
     h
+}
+
+/// Keep a focused list row inside the viewport of `scroll_id`, using row
+/// centers recorded during the previous frame (content-space y, the same
+/// coordinate space `track_list` uses). No-op without a recorded center.
+pub(crate) fn scroll_focused_into_view(
+    ui: &mut Ui,
+    scroll_id: &'static str,
+    centers: &[(usize, f32)],
+    focus: Option<usize>,
+    bottom_inset: f32,
+) {
+    let Some(fi) = focus else { return };
+    let Some((_, cy)) = centers.iter().find(|(qi, _)| *qi == fi) else {
+        return;
+    };
+    let row_h = crate::theme::metrics().row_h;
+    let view_h = (ui.available_height() - bottom_inset).max(row_h);
+    let off = rust_glass::widgets::scroll::scroll_offset(ui, scroll_id);
+    let top = cy - row_h / 2.0;
+    let y = if top < off.y {
+        top
+    } else if top + row_h > off.y + view_h {
+        top + row_h - view_h
+    } else {
+        off.y
+    };
+    if y != off.y {
+        rust_glass::widgets::scroll::set_scroll_offset(ui, scroll_id, vec2(off.x, y));
+    }
 }
 
 /// Aligned track list scrolling under the floating toolbar/player bars:
@@ -36,8 +67,28 @@ pub fn track_list(
     bottom: f32,
     hover_key: &mut Option<u64>,
     downloaded_ids: &HashSet<String>,
+    focused: Option<usize>,
 ) -> Option<ViewOutcome> {
     let mut outcome: Option<ViewOutcome> = None;
+    // Keyboard focus follows the list: keep the focused row inside the
+    // viewport using last frame's scroll offset.
+    if let Some(fi) = focused {
+        let row_h = crate::theme::metrics().row_h;
+        let view_h = (ui.available_height() - top - bottom).max(row_h);
+        let off = rust_glass::widgets::scroll::scroll_offset(ui, scroll_id);
+        let row_top = top + fi as f32 * row_h;
+        let row_bottom = row_top + row_h;
+        let y = if row_top < off.y {
+            row_top
+        } else if row_bottom > off.y + view_h {
+            row_bottom - view_h
+        } else {
+            off.y
+        };
+        if y != off.y {
+            rust_glass::widgets::scroll::set_scroll_offset(ui, scroll_id, vec2(off.x, y));
+        }
+    }
     ScrollArea::new()
         .id(scroll_id)
         .insets(top, bottom)
@@ -69,6 +120,7 @@ pub fn track_list(
                         playlist_names,
                         hover_key,
                         key,
+                        focused == Some(i),
                     ) {
                         outcome = Some(ViewOutcome::Row(i, action));
                     }
@@ -78,7 +130,7 @@ pub fn track_list(
     outcome
 }
 
-/// History grouped by day (UTC), newest first as recorded.
+/// History grouped by local day, newest first as recorded.
 #[allow(clippy::too_many_arguments)]
 pub fn history_list(
     ui: &mut Ui,
@@ -91,28 +143,37 @@ pub fn history_list(
     now_secs: i64,
     hover_key: &mut Option<u64>,
     downloaded_ids: &HashSet<String>,
+    focused: Option<usize>,
+    centers: &mut Vec<(usize, f32)>,
 ) -> Option<ViewOutcome> {
     let mut outcome: Option<ViewOutcome> = None;
+    let offset = local_utc_offset_secs();
+    let local_now = now_secs + offset;
     ScrollArea::new()
         .id("history")
         .insets(0.0, bottom)
         .fade(24.0, 24.0)
         .show(ui, |ui| {
+            // Keyboard focus may be off-screen: last frame's row centers.
+            scroll_focused_into_view(ui, "history", centers, focused, bottom);
+            centers.clear();
+            let row_h = crate::theme::metrics().row_h;
             let mut last_day: Option<i64> = None;
             for (i, entry) in entries.iter().enumerate() {
-                let day = entry.played_at.div_euclid(86_400);
+                let local_played = entry.played_at + offset;
+                let day = local_played.div_euclid(86_400);
                 if Some(day) != last_day {
                     if last_day.is_some() {
                         ui.space(14.0);
                     }
-                    ui.secondary(&day_label(entry.played_at, now_secs));
+                    ui.secondary(&day_label(local_played, local_now));
                     ui.space(4.0);
                     last_day = Some(day);
                 }
-                // Show played-at time (UTC) after the artist.
+                // Show played-at time (local) after the artist.
                 let mut t = entry.track.clone();
                 if entry.played_at > 0 {
-                    let secs = entry.played_at.rem_euclid(86_400);
+                    let secs = local_played.rem_euclid(86_400);
                     t.artist = format!(
                         "{} · {:02}:{:02}",
                         t.artist,
@@ -124,6 +185,8 @@ pub fn history_list(
                 let current = current_id == Some(t.video_id.as_str());
                 let favored = favorites.contains(&t.video_id);
                 let key = row_key(RowKind::History, i, &t.video_id);
+                let top_y = ui.next_pos().y;
+                centers.push((i, top_y + row_h / 2.0));
                 if let Some(action) = track_row(
                     ui,
                     &t,
@@ -136,12 +199,62 @@ pub fn history_list(
                     playlist_names,
                     hover_key,
                     key,
+                    focused == Some(i),
                 ) {
                     outcome = Some(ViewOutcome::Row(i, action));
                 }
             }
         });
     outcome
+}
+
+/// Local UTC offset in seconds (cached once per process). Falls back to 0
+/// (UTC) if the OS query fails.
+pub(crate) fn local_utc_offset_secs() -> i64 {
+    use std::sync::OnceLock;
+    static OFFSET: OnceLock<i64> = OnceLock::new();
+    *OFFSET.get_or_init(|| {
+        #[cfg(windows)]
+        unsafe {
+            #[repr(C)]
+            struct SystemTime {
+                year: u16,
+                month: u16,
+                day_of_week: u16,
+                day: u16,
+                hour: u16,
+                minute: u16,
+                second: u16,
+                ms: u16,
+            }
+            #[repr(C)]
+            struct TimeZoneInformation {
+                bias: i32,
+                standard_name: [u16; 32],
+                standard_date: SystemTime,
+                standard_bias: i32,
+                daylight_name: [u16; 32],
+                daylight_date: SystemTime,
+                daylight_bias: i32,
+            }
+            extern "system" {
+                fn GetTimeZoneInformation(tz: *mut TimeZoneInformation) -> u32;
+            }
+            let mut tzi: TimeZoneInformation = std::mem::zeroed();
+            let id = GetTimeZoneInformation(&mut tzi);
+            // Windows bias is minutes *behind* UTC: UTC = local + bias.
+            let extra = match id {
+                1 => tzi.standard_bias,
+                2 => tzi.daylight_bias,
+                _ => 0,
+            };
+            -((tzi.bias + extra) as i64) * 60
+        }
+        #[cfg(not(windows))]
+        {
+            0
+        }
+    })
 }
 
 fn day_label(played_at: i64, now_secs: i64) -> String {
@@ -187,12 +300,13 @@ pub(crate) fn draw_sidebar_toggle(
     } else {
         "Show sidebar"
     };
+    let pal = Palette::new(ui.ctx.theme.dark, ui.ctx.theme.accent);
     let resp = plain_icon_button(ui, vec2(28.0, 28.0), tip, |p, c, hov, held| {
         let a = if hov || held { 0.95 } else { 0.7 };
         let base = if on_dark {
             Color::WHITE
         } else {
-            Color::gray(0.3)
+            pal.text_primary
         };
         // A sidebar glyph: a rounded frame with the leading column line.
         let r = rect(c.x - 7.0, c.y - 6.0, 14.0, 12.0);

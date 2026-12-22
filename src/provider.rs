@@ -1,9 +1,12 @@
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use innertube_rs::{FormatFilter, FormatType, Innertube, MusicSearchFilter, QualityPreference};
+use innertube_rs::{
+    FormatFilter, FormatType, Innertube, MusicResponsiveListItemNode, MusicSearchFilter,
+    MusicTrackItem, NodeListExt, PlaylistPanelVideoNode, QualityPreference,
+};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 
 use crate::logging;
@@ -14,26 +17,89 @@ use crate::track::{LyricLine, LyricWord, LyricsData, TrackItem};
 /// behind TrackItem/Event types, so the source can be swapped without
 /// touching UI/playback code (see DEC-0008/0009).
 pub enum Command {
-    Search(String),
+    /// Live search carries a monotonically increasing sequence number so
+    /// out-of-order responses (each command runs as its own task) can be
+    /// dropped instead of overwriting newer keystrokes' results.
+    Search(String, u64),
+    SearchAlbums(String, u64),
+    SearchArtists(String, u64),
+    /// Open an album page by browse id (MPREb_...): tracklist + metadata.
+    OpenAlbum(String),
+    /// Open an artist page by artist id (UC...): top songs + albums.
+    OpenArtist(String),
+    /// Cover artwork for an album page header.
+    AlbumCover {
+        browse_id: String,
+        url: String,
+    },
     /// Open a buffered stream for playback: resolve a URL, create the
     /// shared buffer and start its fetcher. Playback starts from the buffer.
     OpenStream(TrackItem),
     /// Download the whole track to the local cache (fallback path).
     LoadDownload(TrackItem),
-    /// Download the track into the downloads dir (+ its lyrics as .lrc).
-    DownloadTrack(TrackItem),
+    /// Download the track into the downloads dir (+ its lyrics as .lrc,
+    /// using this source order).
+    DownloadTrack(TrackItem, Vec<crate::settings::LyricsProvider>),
     Artwork(TrackItem),
     /// High-resolution artwork for the big views (Now Playing, lyrics).
     HeroArtwork(TrackItem),
-    Lyrics(TrackItem),
+    /// Fetch lyrics, trying these sources in order.
+    Lyrics(TrackItem, Vec<crate::settings::LyricsProvider>),
     /// Warm the stream-URL cache for a likely next track (no audio work).
     Prefetch(TrackItem),
     /// Fetch songs related to the currently playing track for Smart Queue.
-    Related(TrackItem),
+    /// `round` rotates the batch so replaying the same song yields a
+    /// different set of additions each time; `taste` is the user's strongest
+    /// artists (normalized key, weight) from the local library.
+    Related(TrackItem, u64, Vec<(String, u32)>),
+    /// Replace the persisted sibling overrides: (original video id, the
+    /// video id the user chose to play instead). Stream resolution, the
+    /// cache and downloads use the chosen source; track identity in the
+    /// UI stays the original (PLAN.md section 7 rule 3).
+    SetOverrides(Vec<(String, String)>),
 }
 
 pub enum Event {
-    SearchDone(Vec<TrackItem>),
+    SearchDone {
+        seq: u64,
+        tracks: Vec<TrackItem>,
+    },
+    AlbumsDone {
+        seq: u64,
+        albums: Vec<crate::track::AlbumRef>,
+    },
+    ArtistsDone {
+        seq: u64,
+        artists: Vec<crate::track::ArtistRef>,
+    },
+    /// A search (by `seq`) failed; sequenced like the Done events so a
+    /// stale failure cannot clobber a newer search's status.
+    SearchFailed {
+        seq: u64,
+        message: String,
+    },
+    AlbumLoaded {
+        browse_id: String,
+        title: String,
+        artist: Option<String>,
+        year: Option<String>,
+        thumbnail: Option<String>,
+        tracks: Vec<TrackItem>,
+    },
+    ArtistLoaded {
+        browse_id: String,
+        name: String,
+        subscribers: Option<String>,
+        thumbnail: Option<String>,
+        top: Vec<TrackItem>,
+        albums: Vec<crate::track::AlbumRef>,
+    },
+    AlbumArt {
+        browse_id: String,
+        width: u32,
+        height: u32,
+        rgba: Vec<u8>,
+    },
     Failed(String),
     StreamOpened {
         video_id: String,
@@ -92,6 +158,72 @@ const DEFAULT_MAX_AHEAD_BYTES: u64 = 4 * 1024 * 1024;
 const DEFAULT_CACHE_CAP_BYTES: u64 = 512 * 1024 * 1024;
 
 static CACHE_CAP_SETTING: AtomicU64 = AtomicU64::new(DEFAULT_CACHE_CAP_BYTES);
+
+/// Whether `yt-dlp` was found on PATH at startup (optional external
+/// resolver, DEC-0036). False keeps the native-only path.
+static YT_DLP_AVAILABLE: AtomicBool = AtomicBool::new(false);
+
+/// Scan PATH once for the yt-dlp executable (no subprocess at startup).
+fn find_yt_dlp() -> bool {
+    let Some(paths) = std::env::var_os("PATH") else {
+        return false;
+    };
+    std::env::split_paths(&paths).any(|dir| {
+        ["yt-dlp.exe", "yt-dlp"]
+            .iter()
+            .any(|n| dir.join(n).is_file())
+    })
+}
+
+/// Whether the optional yt-dlp resolver is available (Settings shows it).
+pub fn yt_dlp_installed() -> bool {
+    YT_DLP_AVAILABLE.load(Ordering::Relaxed)
+}
+
+/// First http(s) line of `yt-dlp -g` output.
+fn first_stream_url(stdout: &str) -> Option<String> {
+    stdout
+        .lines()
+        .map(str::trim)
+        .find(|l| l.starts_with("http"))
+        .map(str::to_string)
+}
+
+fn yt_dlp_stream_url_available() -> bool {
+    YT_DLP_AVAILABLE.load(Ordering::Relaxed)
+}
+
+/// Resolve a playable audio URL with yt-dlp when it is installed. yt-dlp
+/// tracks YouTube's client/signature changes, which the pinned native
+/// client can miss; it is only a fallback. None when unavailable or failed.
+async fn yt_dlp_stream_url(video_id: &str) -> Option<String> {
+    if !YT_DLP_AVAILABLE.load(Ordering::Relaxed) {
+        return None;
+    }
+    let watch = format!("https://music.youtube.com/watch?v={video_id}");
+    let mut cmd = tokio::process::Command::new("yt-dlp");
+    cmd.args([
+        "-g",
+        "--no-playlist",
+        "--no-warnings",
+        // m4a keeps the MP4/AAC path the decoder supports (no Opus).
+        "-f",
+        "140/bestaudio[ext=m4a]",
+        &watch,
+    ])
+    .stdin(std::process::Stdio::null())
+    .stderr(std::process::Stdio::null());
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW: no console flash
+    let out = tokio::time::timeout(Duration::from_secs(25), cmd.output())
+        .await
+        .ok()?
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    first_stream_url(&String::from_utf8_lossy(&out.stdout))
+}
 static MAX_AHEAD_SETTING: AtomicU64 = AtomicU64::new(DEFAULT_MAX_AHEAD_BYTES);
 
 /// Apply Settings > Library and storage (cache cap, in bytes).
@@ -142,8 +274,8 @@ fn parse_content_range_total(headers: &reqwest::header::HeaderMap) -> Option<u64
     value.rsplit('/').next()?.trim().parse().ok()
 }
 
-/// Delete oldest cached .mp4 files (never `keep`) until the cache is
-/// within CACHE_CAP_BYTES.
+/// Delete oldest cached `.mp4` and `.stream` files (never `keep`) until the
+/// cache is within CACHE_CAP_BYTES.
 fn enforce_cache_cap(cache_dir: &Path, keep: &Path) {
     let Ok(entries) = std::fs::read_dir(cache_dir) else {
         return;
@@ -152,7 +284,11 @@ fn enforce_cache_cap(cache_dir: &Path, keep: &Path) {
     let mut total: u64 = 0;
     for entry in entries.flatten() {
         let path = entry.path();
-        if path.extension().map(|e| e != "mp4").unwrap_or(true) {
+        let is_cache_file = matches!(
+            path.extension().and_then(|e| e.to_str()),
+            Some("mp4" | "stream")
+        );
+        if !is_cache_file {
             continue;
         }
         if let Ok(meta) = entry.metadata() {
@@ -178,10 +314,45 @@ fn enforce_cache_cap(cache_dir: &Path, keep: &Path) {
     }
 }
 
+/// Remove leftover `.stream` spool files from previous sessions on startup.
+fn cleanup_stale_spools(cache_dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(cache_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) == Some("stream") {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+}
+
 /// Resolved stream URLs per video id, with their expiry (unix seconds).
 /// Signed URLs are valid for hours, so a replay or a prefetched next track
 /// skips the extra network round trip before the first byte.
 type UrlCache = Arc<std::sync::Mutex<std::collections::HashMap<String, (String, u64)>>>;
+
+/// User sibling overrides: original video id -> source id to play instead.
+type Overrides = Arc<std::sync::Mutex<std::collections::HashMap<String, String>>>;
+
+/// Per-seed memory of tracks already handed to Smart Queue, so a replay of
+/// the same song serves fresh material instead of the same batch.
+type ServedMemory = Arc<std::sync::Mutex<std::collections::HashMap<String, Vec<String>>>>;
+
+/// Per-seed continuation of the YT Music automix radio: (token, queue
+/// playlist id). Each request pages deeper into the same radio, so replays
+/// keep yielding new songs.
+type RadioTokens = Arc<std::sync::Mutex<std::collections::HashMap<String, (String, String)>>>;
+
+/// The video id actually played for `id`: the user's override when one
+/// exists, otherwise the id itself.
+fn effective_id(overrides: &Overrides, id: &str) -> String {
+    overrides
+        .lock()
+        .ok()
+        .and_then(|m| m.get(id).cloned())
+        .unwrap_or_else(|| id.to_string())
+}
 
 fn now_secs() -> u64 {
     SystemTime::now()
@@ -192,16 +363,16 @@ fn now_secs() -> u64 {
 
 async fn resolve_stream_url(
     yt: &Innertube,
-    track: &TrackItem,
+    video_id: &str,
     cache: &UrlCache,
 ) -> Result<String, String> {
     let now = now_secs();
     if let Ok(mut c) = cache.lock() {
-        match c.get(&track.video_id) {
+        match c.get(video_id) {
             // A minute of margin: never hand out a URL about to expire.
             Some((url, expires)) if *expires > now + 60 => return Ok(url.clone()),
             Some(_) => {
-                c.remove(&track.video_id);
+                c.remove(video_id);
             }
             None => {}
         }
@@ -209,13 +380,19 @@ async fn resolve_stream_url(
     // Generic player URL (not the YTMUSIC-client one): Spike C showed
     // ranges beyond 1 MiB return 403 on the music-client URL.
     let started = Instant::now();
-    let url = yt
-        .get_stream_url(&track.video_id, &audio_filter())
-        .await
-        .map_err(|e| format!("stream resolve: {e}"))?;
+    let url = match yt.get_stream_url(video_id, &audio_filter()).await {
+        Ok(u) => u,
+        Err(e) => match yt_dlp_stream_url(video_id).await {
+            Some(u) => {
+                logging::audio_always(format!("innertube resolve failed ({e}); using yt-dlp"));
+                u
+            }
+            None => return Err(format!("stream resolve: {e}")),
+        },
+    };
     if let Ok(mut c) = cache.lock() {
         c.insert(
-            track.video_id.clone(),
+            video_id.to_string(),
             (url.clone(), url_expiry(&url).unwrap_or(now + 3600)),
         );
     }
@@ -256,7 +433,7 @@ fn stream_client() -> reqwest::Client {
 /// the buffer so the UI can recover and resume.
 async fn fetch_stream(
     yt: Innertube,
-    track: TrackItem,
+    video_id: String,
     buffer: Arc<StreamBuffer>,
     mut url: String,
     url_cache: UrlCache,
@@ -282,6 +459,10 @@ async fn fetch_stream(
         ));
     }
     let mut failures = 0u32;
+    // Reconnect cycles are counted separately from generic failures: a
+    // server that keeps serving a few bytes between 403s would otherwise
+    // reset `failures` forever and the UI could sit in "Reconnecting…".
+    let mut reconnects = 0u32;
     let client = stream_client();
     loop {
         let Some(task) = fetcher.next_task(max_ahead_bytes()) else {
@@ -308,6 +489,21 @@ async fn fetch_stream(
                     fetcher.set_total(task.start);
                     continue;
                 }
+                if status.as_u16() == 200 && task.start > 0 {
+                    // The server ignored the Range header: the body starts
+                    // at byte 0 and would be written at the wrong offset.
+                    failures += 1;
+                    logging::audio_always(format!(
+                        "range ignored at {} (200); retrying",
+                        task.start
+                    ));
+                    if failures > 3 {
+                        fetcher.fail("server ignored range requests".to_string());
+                        break;
+                    }
+                    fetcher.wait_for_work(backoff(failures));
+                    continue;
+                }
                 if !status.is_success() && status.as_u16() != 206 {
                     failures += 1;
                     let body = resp.text().await.unwrap_or_default();
@@ -323,12 +519,36 @@ async fn fetch_stream(
                         break;
                     }
                     if matches!(status.as_u16(), 401 | 403 | 410) {
+                        reconnects += 1;
+                        if reconnects > 8 {
+                            logging::audio_always(format!(
+                                "giving up after {reconnects} reconnects at byte {}",
+                                task.start
+                            ));
+                            fetcher.fail("stream kept rejecting ranges".to_string());
+                            break;
+                        }
                         fetcher.set_reconnecting();
                         // Drop the stale entry so the re-resolve really hits the network.
                         if let Ok(mut c) = url_cache.lock() {
-                            c.remove(&track.video_id);
+                            c.remove(&video_id);
                         }
-                        match resolve_stream_url(&yt, &track, &url_cache).await {
+                        // Alternate resolvers on successive 403s: neither is
+                        // always right (measured 2026-12-21: one yt-dlp URL
+                        // 403'd even at byte 0 while another passed 1 MiB,
+                        // and a fresh innertube URL served the whole file).
+                        let fresh = if failures % 2 == 1 && yt_dlp_stream_url_available() {
+                            match yt_dlp_stream_url(&video_id).await {
+                                Some(u) => {
+                                    logging::audio_always("re-resolved stream URL via yt-dlp");
+                                    Ok(u)
+                                }
+                                None => resolve_stream_url(&yt, &video_id, &url_cache).await,
+                            }
+                        } else {
+                            resolve_stream_url(&yt, &video_id, &url_cache).await
+                        };
+                        match fresh {
                             Ok(fresh) => {
                                 url = fresh;
                                 fetcher.set_filling();
@@ -361,6 +581,11 @@ async fn fetch_stream(
                             break;
                         }
                         failures = 0;
+                        // A real chunk clears the reconnect streak; tiny
+                        // trickles do not.
+                        if bytes.len() as u64 >= 64 * 1024 {
+                            reconnects = 0;
+                        }
                     }
                     _ => {
                         failures += 1;
@@ -386,27 +611,30 @@ async fn fetch_stream(
     logging::audio_always("stream fetcher stopped");
 }
 
+/// `video_id` is the effective source id (the override when one exists);
+/// `track.video_id` stays the identity used for events and library records.
 async fn download_track(
     yt: &Innertube,
     track: &TrackItem,
+    video_id: &str,
     cache_dir: &Path,
     ev: &UnboundedSender<Event>,
     url_cache: &UrlCache,
 ) -> Result<PathBuf, String> {
-    let file = cache_dir.join(format!("{}.mp4", sanitize(&track.video_id)));
+    let file = cache_dir.join(format!("{}.mp4", sanitize(video_id)));
     if let Ok(meta) = std::fs::metadata(&file) {
         if meta.len() > 1024 {
             return Ok(file);
         }
     }
     std::fs::create_dir_all(cache_dir).map_err(|e| format!("cache dir: {e}"))?;
-    let part = cache_dir.join(format!("{}.mp4.part", sanitize(&track.video_id)));
+    let part = cache_dir.join(format!("{}.mp4.part", sanitize(video_id)));
     let filter = audio_filter();
 
     let client = stream_client();
     let mut last_err = String::new();
     for _attempt in 0..2 {
-        let url = resolve_stream_url(yt, track, url_cache).await?;
+        let url = resolve_stream_url(yt, video_id, url_cache).await?;
         let mut out = std::fs::File::create(&part).map_err(|e| format!("cache file: {e}"))?;
         use std::io::Write;
         let mut offset: u64 = 0;
@@ -438,7 +666,7 @@ async fn download_track(
             if !status.is_success() && status.as_u16() != 206 {
                 if matches!(status.as_u16(), 401 | 403 | 410) {
                     if let Ok(mut c) = url_cache.lock() {
-                        c.remove(&track.video_id);
+                        c.remove(video_id);
                     }
                 }
                 last_err = format!("download status {status} at byte {offset}");
@@ -481,11 +709,11 @@ async fn download_track(
     // Fallback: sequential whole-stream download (no Range). Observed
     // googlevideo returning 403 on later ranges for some sessions/URLs
     // while download() returns the full file (Spike C, 2026-12-17).
-    if let Ok(resp) = yt.download(&track.video_id, &filter).await {
+    if let Ok(resp) = yt.download(video_id, &filter).await {
         if resp.status().is_success() {
             if let Ok(bytes) = resp.bytes().await {
                 if bytes.len() > 1024 {
-                    let part = cache_dir.join(format!("{}.mp4.part", sanitize(&track.video_id)));
+                    let part = cache_dir.join(format!("{}.mp4.part", sanitize(video_id)));
                     if std::fs::write(&part, &bytes).is_ok() {
                         if let Ok(()) = std::fs::rename(&part, &file) {
                             enforce_cache_cap(cache_dir, &file);
@@ -497,6 +725,414 @@ async fn download_track(
         }
     }
     Err(format!("stream download failed: {last_err}"))
+}
+
+/// One provider track (songs search, album/artist pages, related) into our
+/// boundary type, carrying album/artist browse ids for page navigation.
+fn track_from_item(s: &MusicTrackItem) -> TrackItem {
+    TrackItem {
+        video_id: s.video_id.clone(),
+        title: s.title.clone(),
+        artist: s
+            .artists
+            .iter()
+            .map(|a| a.name.as_str())
+            .collect::<Vec<_>>()
+            .join(", "),
+        album: s.album.as_ref().map(|a| a.title.clone()),
+        album_id: s.album.as_ref().and_then(|a| a.browse_id.clone()),
+        artist_id: s.artists.first().and_then(|a| a.browse_id.clone()),
+        duration_secs: s.duration.as_deref().and_then(TrackItem::parse_duration),
+        duration: s.duration.clone(),
+        artwork: s.thumbnail.clone(),
+    }
+}
+
+/// Merge an artist's own catalog with radio picks for a related batch:
+/// interleaved (own entry first each round), deduped, seed excluded, capped.
+/// Keeping both halves is what makes a batch feel like "songs by an artist
+/// you like" plus "artists like them" instead of a radio tail.
+fn merge_related(
+    seed: &TrackItem,
+    own: &[TrackItem],
+    radio: &[TrackItem],
+    round: u64,
+) -> Vec<TrackItem> {
+    const CAP: usize = 20;
+    let mut out: Vec<TrackItem> = Vec::new();
+    let mut i = 0;
+    while out.len() < CAP && (i < own.len() || i < radio.len()) {
+        for t in [own.get(i), radio.get(i)].into_iter().flatten() {
+            if out.len() >= CAP || t.video_id == seed.video_id {
+                continue;
+            }
+            if out.iter().any(|x| x.video_id == t.video_id) {
+                continue;
+            }
+            out.push(t.clone());
+        }
+        i += 1;
+    }
+    // The lead is always a song by the seed's artist when one exists (the
+    // next queued song is by the artist you are hearing); the rest is
+    // rotated by the request round so replays add a different set.
+    let seed_artist = crate::track::normalize_key(&seed.artist);
+    let lead = if seed_artist.is_empty() {
+        None
+    } else {
+        out.iter()
+            .position(|t| {
+                let a = crate::track::normalize_key(&t.artist);
+                !a.is_empty() && (a.contains(&seed_artist) || seed_artist.contains(&a))
+            })
+            .map(|pos| out.remove(pos))
+    };
+    if !out.is_empty() {
+        let rot = (round % out.len() as u64) as usize;
+        out.rotate_left(rot);
+    }
+    if let Some(t) = lead {
+        out.insert(0, t);
+    }
+    out
+}
+
+/// Map the YT Music related list into our boundary type: the actual
+/// related pool for the seed song (same genre/vibe neighborhood Google's
+/// own UI shows), minus the seed, length outliers (shorts, live sets) and
+/// near-duplicates.
+fn smart_from_related(seed: &TrackItem, nodes: &[innertube_rs::parser::YTNode]) -> Vec<TrackItem> {
+    smart_from_items(seed, nodes.find_music_items().into_iter())
+}
+
+/// Recursively find the first object under `key` (the queue panel lives deep
+/// inside the /next response).
+fn find_key<'a>(v: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+    match v {
+        serde_json::Value::Object(map) => {
+            if let Some(found) = map.get(key) {
+                return Some(found);
+            }
+            map.values().find_map(|x| find_key(x, key))
+        }
+        serde_json::Value::Array(items) => items.iter().find_map(|x| find_key(x, key)),
+        _ => None,
+    }
+}
+
+/// The automix preview's watch-playlist payload, when the first /next page
+/// carries one instead of the queue (same fallback the web client uses).
+fn automix_payload(raw: &serde_json::Value) -> Option<serde_json::Value> {
+    let preview = find_key(raw, "automixPreviewVideoRenderer")?;
+    let content = preview.get("content")?;
+    let automix = content.get("automixPlaylistVideoRenderer")?;
+    let endpoint = automix
+        .pointer("/navigationEndpoint/watchPlaylistEndpoint")?
+        .as_object()?;
+    Some(serde_json::Value::Object(endpoint.clone()))
+}
+
+/// One page of the automix radio.
+struct UpNextPage {
+    tracks: Vec<TrackItem>,
+    continuation: Option<String>,
+    playlist_id: Option<String>,
+}
+
+/// One page of the YT Music automix radio for `video_id`: POST /next with
+/// the `RDAMVM<id>` playlist, then page with the panel's continuation token.
+async fn fetch_up_next_page(
+    yt: &Innertube,
+    video_id: &str,
+    continuation: Option<&str>,
+    queue_playlist: Option<&str>,
+) -> Result<UpNextPage, String> {
+    let mut payload = serde_json::json!({
+        "videoId": video_id,
+        "playlistId": queue_playlist
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("RDAMVM{video_id}")),
+    });
+    if let Some(token) = continuation {
+        payload["continuation"] = serde_json::Value::String(token.to_string());
+    }
+    let raw = post_next(yt, payload).await?;
+    if find_panel(&raw).is_none() {
+        if let Some(mut automix) = automix_payload(&raw) {
+            automix["videoId"] = serde_json::json!(video_id);
+            return up_next_from_raw(&post_next(yt, automix).await?);
+        }
+        return Err("no queue panel in the response".to_string());
+    }
+    up_next_from_raw(&raw)
+}
+
+/// POST one /next payload and decode the JSON body.
+async fn post_next(
+    yt: &Innertube,
+    payload: serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    let resp = yt
+        .session
+        .post_innertube_client("YTMUSIC", "/next", payload)
+        .await
+        .map_err(|e| e.to_string())?;
+    let text = resp.text().await.map_err(|e| e.to_string())?;
+    serde_json::from_str(&text).map_err(|e| e.to_string())
+}
+
+/// The queue panel inside a /next response: `playlistPanelRenderer` on the
+/// first page, `playlistPanelContinuation` on later pages.
+fn find_panel(v: &serde_json::Value) -> Option<&serde_json::Value> {
+    find_key(v, "playlistPanelRenderer").or_else(|| find_key(v, "playlistPanelContinuation"))
+}
+
+/// Tracks, next continuation and queue playlist id from one /next response.
+fn up_next_from_raw(raw: &serde_json::Value) -> Result<UpNextPage, String> {
+    let panel = find_panel(raw).ok_or_else(|| "no queue panel in the response".to_string())?;
+    let items: Vec<TrackItem> = panel
+        .get("contents")
+        .and_then(|c| c.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(PlaylistPanelVideoNode::from_value)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default()
+        .iter()
+        .filter(|it| !it.title.trim().is_empty())
+        .filter_map(|it| {
+            let duration_secs = it.duration.as_deref().and_then(TrackItem::parse_duration);
+            if let Some(s) = duration_secs {
+                if !(45..=1200).contains(&s) {
+                    return None;
+                }
+            }
+            Some(TrackItem {
+                video_id: it.id.clone(),
+                title: it.title.clone(),
+                artist: it.author.clone().unwrap_or_default(),
+                album: None,
+                album_id: None,
+                artist_id: None,
+                duration: it.duration.clone(),
+                duration_secs,
+                artwork: None,
+            })
+        })
+        .collect();
+    let continuation = panel
+        .get("continuation")
+        .and_then(|c| c.as_str())
+        .map(str::to_string)
+        .or_else(|| {
+            panel
+                .get("continuations")
+                .and_then(|c| c.as_array())
+                .and_then(|arr| {
+                    arr.iter().find_map(|c| {
+                        c.get("nextRadioContinuationData")
+                            .or_else(|| c.get("nextContinuationData"))
+                            .and_then(|d| d.get("continuation"))
+                            .and_then(|v| v.as_str())
+                            .map(str::to_string)
+                    })
+                })
+        });
+    Ok(UpNextPage {
+        tracks: items,
+        continuation,
+        playlist_id: panel
+            .get("playlistId")
+            .and_then(|c| c.as_str())
+            .map(str::to_string),
+    })
+}
+
+/// The mapping half of `smart_from_related`, separated so tests can feed
+/// list items without building the whole response tree.
+fn smart_from_items<'a>(
+    seed: &TrackItem,
+    items: impl Iterator<Item = &'a MusicResponsiveListItemNode>,
+) -> Vec<TrackItem> {
+    let mut out: Vec<TrackItem> = Vec::new();
+    for item in items {
+        let Some(id) = item.id.clone() else {
+            continue;
+        };
+        if id == seed.video_id || item.title.trim().is_empty() {
+            continue;
+        }
+        let duration_secs = item
+            .duration
+            .as_deref()
+            .and_then(TrackItem::parse_duration)
+            .or_else(|| item.duration_ms.map(|ms| (ms / 1000) as u32));
+        if let Some(s) = duration_secs {
+            if !(45..=1200).contains(&s) {
+                continue;
+            }
+        }
+        let artwork = item
+            .thumbnails
+            .thumbnails
+            .iter()
+            .max_by_key(|t| t.width.unwrap_or(0) * t.height.unwrap_or(0))
+            .map(|t| t.url.clone());
+        let t = TrackItem {
+            video_id: id,
+            title: item.title.clone(),
+            artist: item
+                .artists
+                .iter()
+                .map(|a| a.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", "),
+            album: item.album.clone(),
+            album_id: item.album_id.clone(),
+            artist_id: item.artists.first().and_then(|a| a.id.clone()),
+            duration: item.duration.clone(),
+            duration_secs,
+            artwork,
+        };
+        if out.iter().any(|x| crate::track::same_song(x, &t)) {
+            continue;
+        }
+        out.push(t);
+    }
+    out
+}
+
+/// 64-bit FNV-1a, for deterministic per-seed shuffles.
+fn fnv1a(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in bytes {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+/// Park-Miller style step (deterministic, no dependency).
+fn next_rand(x: u64) -> u64 {
+    x.wrapping_mul(6_364_136_223_846_793_005)
+        .wrapping_add(1_442_695_040_888_963_407)
+}
+
+/// How strongly an artist matches the user's local taste (0 = unknown).
+fn taste_weight(artist: &str, taste: &[(String, u32)]) -> f32 {
+    let mut best = 0.0f32;
+    for part in artist.split(',').map(crate::track::normalize_key) {
+        if part.is_empty() {
+            continue;
+        }
+        for (key, count) in taste {
+            if part == *key || part.contains(key.as_str()) || key.contains(part.as_str()) {
+                best = best.max(1.0 + (*count as f32 / 25.0).min(4.0));
+            }
+        }
+    }
+    best
+}
+
+/// Weighted sample without replacement: taste artists are likelier, but the
+/// draw stays varied (it never hard-filters to them).
+fn pick_weighted(
+    mut pool: Vec<TrackItem>,
+    want: usize,
+    mut rng: u64,
+    taste: &[(String, u32)],
+) -> Vec<TrackItem> {
+    let mut out = Vec::new();
+    while out.len() < want && !pool.is_empty() {
+        rng = next_rand(rng);
+        let total: f32 = pool
+            .iter()
+            .map(|t| 1.0 + taste_weight(&t.artist, taste))
+            .sum();
+        let mut r = (rng >> 11) as f32 / (1u64 << 53) as f32 * total;
+        let mut idx = 0;
+        for (i, t) in pool.iter().enumerate() {
+            r -= 1.0 + taste_weight(&t.artist, taste);
+            idx = i;
+            if r <= 0.0 {
+                break;
+            }
+        }
+        out.push(pool.swap_remove(idx));
+    }
+    out
+}
+
+/// Build one Smart Queue batch. The pool is the watch-next radio (plus the
+/// artist catalog); `served` is the per-seed memory of what was already
+/// handed out, so replaying the same song draws fresh tracks. The draw is a
+/// seeded weighted sample (taste artists likelier), led by the seed artist.
+/// When the pool has cycled out, the memory resets instead of going silent.
+fn merge_smart_queue(
+    seed: &TrackItem,
+    pool: Vec<TrackItem>,
+    own: &[TrackItem],
+    taste: &[(String, u32)],
+    served: &mut Vec<String>,
+    round: u64,
+) -> Vec<TrackItem> {
+    const CAP: usize = 20;
+    // Dedupe by identity and near-duplicate (re-uploads).
+    let mut kept: Vec<TrackItem> = Vec::new();
+    for t in pool.into_iter().chain(own.iter().cloned()) {
+        if t.video_id == seed.video_id {
+            continue;
+        }
+        if kept
+            .iter()
+            .any(|x| x.video_id == t.video_id || crate::track::same_song(x, &t))
+        {
+            continue;
+        }
+        kept.push(t);
+    }
+    let mut fresh: Vec<TrackItem> = kept
+        .iter()
+        .filter(|t| !served.iter().any(|s| s == &t.video_id))
+        .cloned()
+        .collect();
+    if fresh.len() < 3 {
+        // Everything was served: start a new pass over the whole pool.
+        served.clear();
+        fresh = kept;
+    }
+    let rng = fnv1a(seed.video_id.as_bytes()) ^ round.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    let mut out = pick_weighted(fresh, CAP, rng, taste);
+    // The next song after the current one should be by the artist you are
+    // hearing, when the radio has one to offer.
+    let seed_artist = crate::track::normalize_key(&seed.artist);
+    if !seed_artist.is_empty() {
+        if let Some(pos) = out.iter().position(|t| {
+            let a = crate::track::normalize_key(&t.artist);
+            !a.is_empty() && (a.contains(&seed_artist) || seed_artist.contains(&a))
+        }) {
+            let lead = out.remove(pos);
+            out.insert(0, lead);
+        }
+    }
+    served.extend(out.iter().map(|t| t.video_id.clone()));
+    if served.len() > 400 {
+        let excess = served.len() - 400;
+        served.drain(..excess);
+    }
+    out
+}
+
+/// Artwork URL for a track: its own thumbnail when the source provided
+/// one, else YouTube's canonical thumbnail for the video id. Radio and
+/// related-list items often carry no thumbnail URL, which used to leave
+/// their rows, hero art and the floating player as placeholder icons.
+fn artwork_url(track: &TrackItem) -> String {
+    track
+        .artwork
+        .clone()
+        .unwrap_or_else(|| format!("https://i.ytimg.com/vi/{}/hqdefault.jpg", track.video_id))
 }
 
 /// Download + decode + downscale a thumbnail to `size`x`size` RGBA. None
@@ -518,10 +1154,13 @@ async fn fetch_artwork(yt: &Innertube, url: &str, size: u32) -> Option<(u32, u32
     Some((w, h, rgba.into_raw()))
 }
 
-/// Rewrite a thumbnail URL's trailing size spec (`=w120-h120-l90-rj`) to a
-/// large one. Best effort: URLs without a recognizable spec are unchanged
-/// (the CDN then serves its default, still better than the 96px row art).
-fn hi_res_thumbnail(url: &str) -> String {
+/// Rewrite a thumbnail URL's trailing size spec (`=w120-h120-l90-rj`) to
+/// `size`x`size`. Best effort: URLs without a recognizable spec are
+/// unchanged (the CDN then serves its default).
+///
+/// The source often hands back a small thumbnail URL; resizing that up is
+/// what made artwork look low quality. Ask the CDN for the size we paint.
+fn thumbnail_at(url: &str, size: u32) -> String {
     let Some(eq) = url.rfind('=') else {
         return url.to_string();
     };
@@ -533,7 +1172,7 @@ fn hi_res_thumbnail(url: &str) -> String {
     if !w.starts_with('w') || !h.starts_with('h') {
         return url.to_string();
     }
-    let mut out = format!("{}=w544-h544", &url[..eq]);
+    let mut out = format!("{}=w{size}-h{size}", &url[..eq]);
     for rest in parts {
         out.push('-');
         out.push_str(rest);
@@ -585,9 +1224,16 @@ fn parse_lyricsfile(text: &str) -> Option<Vec<LyricLine>> {
     (!out.is_empty()).then_some(out)
 }
 
+/// Parse a bracketed/angle-bracketed timestamp: `[mm:ss.xx]` (LRC) or
+/// `<mm:ss.xx>` (enhanced LRC word tags) -> (seconds, bytes consumed).
 fn parse_tag(s: &str) -> Option<(f64, usize)> {
-    // "[mm:ss.xx]rest" -> (seconds, bytes consumed including brackets)
-    let inner_end = s.find(']')?;
+    let open = s.chars().next()?;
+    let close = match open {
+        '[' => ']',
+        '<' => '>',
+        _ => return None,
+    };
+    let inner_end = s.find(close)?;
     let inner = &s[1..inner_end];
     let (min_s, sec_s) = inner.split_once(':')?;
     let mins: f64 = min_s.trim().parse().ok()?;
@@ -608,6 +1254,48 @@ fn parse_tag(s: &str) -> Option<(f64, usize)> {
     Some((mins * 60.0 + secs + frac_val, inner_end + 1))
 }
 
+/// Split a line body into plain text plus enhanced-LRC word timings
+/// (`<mm:ss.xx>word`). Lines without word tags yield no words.
+fn split_enhanced_words(rest: &str) -> (String, Vec<LyricWord>) {
+    let mut text = String::new();
+    let mut words: Vec<LyricWord> = Vec::new();
+    let mut pending: Option<(f64, String)> = None;
+    let mut i = 0usize;
+    while i < rest.len() {
+        let tail = &rest[i..];
+        if tail.starts_with('<') {
+            if let Some((t, n)) = parse_tag(tail) {
+                if let Some((ws, wt)) = pending.take() {
+                    if !wt.is_empty() {
+                        words.push(LyricWord {
+                            start: ws,
+                            text: wt,
+                        });
+                    }
+                }
+                pending = Some((t, String::new()));
+                i += n;
+                continue;
+            }
+        }
+        let ch = tail.chars().next().expect("non-empty tail");
+        text.push(ch);
+        if let Some((_, wt)) = pending.as_mut() {
+            wt.push(ch);
+        }
+        i += ch.len_utf8();
+    }
+    if let Some((ws, wt)) = pending.take() {
+        if !wt.is_empty() {
+            words.push(LyricWord {
+                start: ws,
+                text: wt,
+            });
+        }
+    }
+    (text, words)
+}
+
 fn parse_lrc(text: &str) -> Vec<LyricLine> {
     let mut out = Vec::new();
     for raw in text.lines() {
@@ -622,15 +1310,16 @@ fn parse_lrc(text: &str) -> Vec<LyricLine> {
                 None => break,
             }
         }
-        let line_text = rest.trim();
-        if line_text.is_empty() {
+        let (line_text, words) = split_enhanced_words(rest);
+        let line_text = line_text.trim();
+        if line_text.is_empty() && words.is_empty() {
             continue;
         }
         for start in starts {
             out.push(LyricLine {
                 start,
                 text: line_text.to_string(),
-                words: Vec::new(),
+                words: words.clone(),
             });
         }
     }
@@ -638,7 +1327,143 @@ fn parse_lrc(text: &str) -> Vec<LyricLine> {
     out
 }
 
-async fn fetch_lyrics(yt: &Innertube, track: &TrackItem) -> Option<LyricsData> {
+// ---------------------------------------------------------------- lyrics
+// Provider chain. Word-sync sources are tried first, in order, and the
+// first one with word timings wins; line-synced/plain results are kept as
+// a fallback. All sources are free and keyless (DEC-0027).
+
+const LYRICS_UA: &str = "oopylo/0.1 (personal music client)";
+const LYRICS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Whether the lyrics carry word-level timings anywhere.
+fn has_word_sync(data: &LyricsData) -> bool {
+    matches!(data, LyricsData::Timed(lines) if lines.iter().any(|l| !l.words.is_empty()))
+}
+
+/// Normalized containment: "Deja Vu" matches "Deja Vu (Live)".
+fn names_overlap(want: &str, got: &str) -> bool {
+    let (a, b) = (
+        crate::track::normalize_key(want),
+        crate::track::normalize_key(got),
+    );
+    !a.is_empty() && !b.is_empty() && (a.contains(&b) || b.contains(&a))
+}
+
+/// Artist match against a possibly comma-joined candidate string.
+fn artists_overlap(want: &str, got: &str) -> bool {
+    got.split(',').any(|part| names_overlap(want, part)) || names_overlap(want, got)
+}
+
+fn collapse_ws(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// TTML time expression (AMLL spec 4.4): `HH:MM:SS.fff`, `MM:SS.fff`,
+/// `SS.fff`, or a seconds value with an `s` suffix.
+fn parse_ttml_time(s: &str) -> Option<f64> {
+    let s = s.trim();
+    if let Some(stripped) = s.strip_suffix('s') {
+        return stripped.parse::<f64>().ok();
+    }
+    let mut secs = 0.0;
+    let mut mult = 1.0;
+    for part in s.rsplit(':') {
+        secs += part.parse::<f64>().ok()? * mult;
+        mult *= 60.0;
+    }
+    Some(secs)
+}
+
+/// Concatenated text of a node, skipping translation / romanization /
+/// background-vocal spans (`ttm:role`).
+fn ttml_text(node: roxmltree::Node) -> String {
+    let mut s = String::new();
+    for child in node.children() {
+        if child.is_text() {
+            s.push_str(child.text().unwrap_or(""));
+        } else if child.is_element() {
+            if child.attributes().any(|a| a.name() == "role") {
+                continue;
+            }
+            s.push_str(&ttml_text(child));
+        }
+    }
+    s
+}
+
+/// Parse AMLL-style TTML into lines with word timings (spaces between spans
+/// are preserved as part of the word text).
+fn parse_ttml(text: &str) -> Option<Vec<LyricLine>> {
+    let doc = roxmltree::Document::parse(text).ok()?;
+    let mut out = Vec::new();
+    for p in doc
+        .descendants()
+        .filter(|n| n.is_element() && n.tag_name().name() == "p")
+    {
+        let Some(start) = p.attribute("begin").and_then(parse_ttml_time) else {
+            continue;
+        };
+        let mut words: Vec<LyricWord> = Vec::new();
+        let mut space_pending = false;
+        for child in p.children() {
+            if child.is_text() {
+                if child
+                    .text()
+                    .map(|t| t.chars().any(char::is_whitespace))
+                    .unwrap_or(false)
+                {
+                    space_pending = true;
+                }
+                continue;
+            }
+            if !child.is_element() || child.tag_name().name() != "span" {
+                continue;
+            }
+            if child.attributes().any(|a| a.name() == "role") {
+                continue;
+            }
+            let raw = ttml_text(child);
+            let t = collapse_ws(&raw);
+            if t.is_empty() {
+                continue;
+            }
+            let Some(wstart) = child.attribute("begin").and_then(parse_ttml_time) else {
+                continue;
+            };
+            let mut wt = String::new();
+            if space_pending && !words.is_empty() {
+                wt.push(' ');
+            }
+            wt.push_str(&t);
+            words.push(LyricWord {
+                start: wstart,
+                text: wt,
+            });
+            space_pending = raw.ends_with(char::is_whitespace);
+        }
+        let line_text = if words.is_empty() {
+            collapse_ws(&ttml_text(p))
+        } else {
+            words.iter().map(|w| w.text.as_str()).collect::<String>()
+        };
+        if line_text.is_empty() {
+            continue;
+        }
+        out.push(LyricLine {
+            start,
+            text: line_text,
+            words,
+        });
+    }
+    if out.is_empty() {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+/// LRCLIB: word sync via `lyricsfile` when the record has it, else LRC/plain.
+async fn fetch_lrclib(client: &reqwest::Client, track: &TrackItem) -> Option<LyricsData> {
     let dur_string;
     let mut params: Vec<(&str, &str)> = vec![
         ("track_name", track.title.as_str()),
@@ -653,12 +1478,11 @@ async fn fetch_lyrics(yt: &Innertube, track: &TrackItem) -> Option<LyricsData> {
             params.push(("duration", dur_string.as_str()));
         }
     }
-    let resp = yt
-        .session
-        .http_client
+    let resp = client
         .get("https://lrclib.net/api/get")
         .query(&params)
-        .header("User-Agent", "oopylo/0.1 (personal music client)")
+        .header("User-Agent", LYRICS_UA)
+        .timeout(LYRICS_TIMEOUT)
         .send()
         .await
         .ok()?;
@@ -693,8 +1517,216 @@ async fn fetch_lyrics(yt: &Innertube, track: &TrackItem) -> Option<LyricsData> {
     None
 }
 
-/// Serialize lyrics for a downloaded .lrc sidecar (line timings;
-/// word timings round-trip to plain line text on load).
+/// LastWave Lyrics API (clashgram.org): free, keyless, word-synced JSON.
+async fn fetch_lastwave(client: &reqwest::Client, track: &TrackItem) -> Option<LyricsData> {
+    let resp = client
+        .get("https://clashgram.org/v1/lyrics")
+        .query(&[
+            ("title", track.title.as_str()),
+            ("artist", track.artist.as_str()),
+        ])
+        .header("User-Agent", LYRICS_UA)
+        .timeout(LYRICS_TIMEOUT)
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let v: serde_json::Value = resp.json().await.ok()?;
+    parse_lastwave(&v, track)
+}
+
+/// LastWave JSON -> lyrics. Pure so the shape is unit-tested without HTTP.
+fn parse_lastwave(v: &serde_json::Value, track: &TrackItem) -> Option<LyricsData> {
+    let got_title = v.get("title").and_then(|x| x.as_str()).unwrap_or("");
+    let got_artist = v.get("artist").and_then(|x| x.as_str()).unwrap_or("");
+    if !names_overlap(&track.title, got_title) || !artists_overlap(&track.artist, got_artist) {
+        return None;
+    }
+    let mut out = Vec::new();
+    for line in v.get("lines")?.as_array()? {
+        let Some(start) = line.get("start").and_then(|x| x.as_f64()) else {
+            continue;
+        };
+        let text = line
+            .get("text")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string();
+        let words = line
+            .get("words")
+            .and_then(|w| w.as_array())
+            .map(|ws| {
+                ws.iter()
+                    .filter_map(|w| {
+                        Some(LyricWord {
+                            start: w.get("start")?.as_f64()? / 1000.0,
+                            text: w.get("text")?.as_str()?.to_string(),
+                        })
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        out.push(LyricLine {
+            start: start / 1000.0,
+            text,
+            words,
+        });
+    }
+    if out.is_empty() {
+        return None;
+    }
+    Some(LyricsData::Timed(out))
+}
+
+/// AMLL TTML API (api.amll.dev): free, keyless TTML with word timings.
+async fn fetch_amll(client: &reqwest::Client, track: &TrackItem) -> Option<LyricsData> {
+    let mut items: Vec<serde_json::Value> = Vec::new();
+    for params in [
+        vec![
+            ("musicName", track.title.as_str()),
+            ("artistName", track.artist.as_str()),
+        ],
+        vec![("q", track.title.as_str())],
+    ] {
+        let resp = client
+            .get("https://api.amll.dev/v1/lyrics/search")
+            .query(&params)
+            .header("User-Agent", LYRICS_UA)
+            .timeout(LYRICS_TIMEOUT)
+            .send()
+            .await
+            .ok()?;
+        // Rate limited: stop asking this provider for this track.
+        if resp.status().as_u16() == 429 {
+            return None;
+        }
+        if !resp.status().is_success() {
+            continue;
+        }
+        let Ok(v) = resp.json::<serde_json::Value>().await else {
+            continue;
+        };
+        items = v
+            .get("data")
+            .and_then(|d| d.get("items"))
+            .and_then(|i| i.as_array())
+            .cloned()
+            .unwrap_or_default();
+        if !items.is_empty() {
+            break;
+        }
+    }
+    let item = items
+        .iter()
+        .find(|it| {
+            let names_ok = it
+                .get("musicNames")
+                .and_then(|x| x.as_array())
+                .map(|ns| {
+                    ns.iter().any(|n| {
+                        n.as_str()
+                            .map(|s| names_overlap(&track.title, s))
+                            .unwrap_or(false)
+                    })
+                })
+                .unwrap_or(false);
+            let artist_ok = it
+                .get("artistNames")
+                .and_then(|x| x.as_array())
+                .map(|a| {
+                    a.iter().any(|n| {
+                        n.as_str()
+                            .map(|s| artists_overlap(&track.artist, s))
+                            .unwrap_or(false)
+                    })
+                })
+                .unwrap_or(false);
+            names_ok && artist_ok
+        })
+        .or_else(|| items.first())?;
+    let id = item.get("id")?.as_u64()?;
+    let resp = client
+        .get("https://api.amll.dev/v1/lyrics/get")
+        .query(&[("id", id.to_string())])
+        .header("User-Agent", LYRICS_UA)
+        .timeout(LYRICS_TIMEOUT)
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let v: serde_json::Value = resp.json().await.ok()?;
+    let ttml = v.get("data").and_then(|d| d.get("lyrics"))?.as_str()?;
+    let lines = parse_ttml(ttml)?;
+    Some(LyricsData::Timed(lines))
+}
+
+/// YouTube Music's own lyrics for the video id (the provider Echo uses by
+/// id). The endpoint is text-only, but some entries embed LRC timestamps,
+/// which are parsed when present.
+async fn fetch_ytmusic(yt: &Innertube, track: &TrackItem) -> Option<LyricsData> {
+    let got = yt.music().get_lyrics(&track.video_id).await.ok()?;
+    let text = got.lyrics_text.trim().to_string();
+    if text.is_empty() {
+        return None;
+    }
+    let lines = parse_lrc(&text);
+    if lines.is_empty() {
+        Some(LyricsData::Plain(text))
+    } else {
+        Some(LyricsData::Timed(lines))
+    }
+}
+
+/// Fetch lyrics from the provider chain in the user's saved order
+/// (DEC-0027): the first word-synced result wins, the first line/plain
+/// result is kept as fallback. An empty order means all sources.
+async fn fetch_lyrics(
+    yt: &Innertube,
+    track: &TrackItem,
+    order: &[crate::settings::LyricsProvider],
+) -> Option<LyricsData> {
+    use crate::settings::LyricsProvider;
+    let client = &yt.session.http_client;
+    let order: Vec<LyricsProvider> = if order.is_empty() {
+        LyricsProvider::ALL.to_vec()
+    } else {
+        order.to_vec()
+    };
+    let mut fallback: Option<LyricsData> = None;
+    for source in order {
+        let data = match source {
+            LyricsProvider::Lrclib => fetch_lrclib(client, track).await,
+            LyricsProvider::Lastwave => fetch_lastwave(client, track).await,
+            LyricsProvider::Amll => fetch_amll(client, track).await,
+            LyricsProvider::YtMusic => fetch_ytmusic(yt, track).await,
+        };
+        if let Some(data) = data {
+            if has_word_sync(&data) {
+                return Some(data);
+            }
+            if fallback.is_none() {
+                fallback = Some(data);
+            }
+        }
+    }
+    fallback
+}
+
+/// `[mm:ss.cc]` / `<mm:ss.cc>` tag for a time in seconds.
+fn time_tag(secs: f64, open: char, close: char) -> String {
+    let total_cs = (secs.max(0.0) * 100.0).round() as i64;
+    let mm = total_cs / 6000;
+    let ss = (total_cs % 6000) / 100;
+    let cs = total_cs % 100;
+    format!("{open}{mm:02}:{ss:02}.{cs:02}{close}")
+}
+
+/// Serialize lyrics for a downloaded .lrc sidecar. Word timings are kept
+/// as enhanced-LRC tags (`<mm:ss.cc>word`) so they round-trip on load.
 pub(crate) fn serialize_lyrics(data: &LyricsData) -> String {
     match data {
         LyricsData::Instrumental => "[oopylo instrumental]\n".to_string(),
@@ -702,11 +1734,15 @@ pub(crate) fn serialize_lyrics(data: &LyricsData) -> String {
         LyricsData::Timed(lines) => {
             let mut out = String::new();
             for line in lines {
-                let total_cs = (line.start * 100.0).round() as i64;
-                let mm = total_cs / 6000;
-                let ss = (total_cs % 6000) / 100;
-                let cs = total_cs % 100;
-                out.push_str(&format!("[{mm:02}:{ss:02}.{cs:02}]{}", line.text));
+                out.push_str(&time_tag(line.start, '[', ']'));
+                if line.words.is_empty() {
+                    out.push_str(&line.text);
+                } else {
+                    for w in &line.words {
+                        out.push_str(&time_tag(w.start, '<', '>'));
+                        out.push_str(&w.text);
+                    }
+                }
                 out.push('\n');
             }
             out
@@ -727,6 +1763,8 @@ pub(crate) fn parse_downloaded_lyrics(text: &str) -> LyricsData {
 }
 
 pub fn spawn(cache_dir: PathBuf, downloads_dir: PathBuf) -> ProviderHandle {
+    cleanup_stale_spools(&cache_dir);
+    YT_DLP_AVAILABLE.store(find_yt_dlp(), Ordering::Relaxed);
     let (cmd_tx, mut cmd_rx) = unbounded_channel::<Command>();
     let (ev_tx, ev_rx) = unbounded_channel::<Event>();
     std::thread::spawn(move || {
@@ -748,15 +1786,24 @@ pub fn spawn(cache_dir: PathBuf, downloads_dir: PathBuf) -> ProviderHandle {
             // Every command runs as its own task: a slow artwork fetch or
             // download never blocks a click-to-play behind it.
             let url_cache: UrlCache = Arc::new(std::sync::Mutex::new(Default::default()));
+            // Sibling overrides, replaced by Command::SetOverrides.
+            let overrides: Overrides = Arc::new(std::sync::Mutex::new(Default::default()));
+            // What Smart Queue already served per seed (session memory).
+            let served: ServedMemory = Arc::new(std::sync::Mutex::new(Default::default()));
+            // Where each seed's automix radio page left off.
+            let radio: RadioTokens = Arc::new(std::sync::Mutex::new(Default::default()));
             while let Some(cmd) = cmd_rx.recv().await {
                 let yt = yt.clone();
                 let ev = ev_tx.clone();
                 let cache = cache_dir.clone();
                 let downloads = downloads_dir.clone();
                 let url_cache = Arc::clone(&url_cache);
+                let overrides = Arc::clone(&overrides);
+                let served = Arc::clone(&served);
+                let radio = Arc::clone(&radio);
                 tokio::spawn(async move {
                     match cmd {
-                        Command::Search(query) => {
+                        Command::Search(query, seq) => {
                             match yt
                                 .search_music(&query, Some(MusicSearchFilter::Songs))
                                 .await
@@ -775,6 +1822,14 @@ pub fn spawn(cache_dir: PathBuf, downloads_dir: PathBuf) -> ProviderHandle {
                                                 .collect::<Vec<_>>()
                                                 .join(", "),
                                             album: s.album.as_ref().map(|a| a.title.clone()),
+                                            album_id: s
+                                                .album
+                                                .as_ref()
+                                                .and_then(|a| a.browse_id.clone()),
+                                            artist_id: s
+                                                .artists
+                                                .first()
+                                                .and_then(|a| a.browse_id.clone()),
                                             duration_secs: s
                                                 .duration
                                                 .as_deref()
@@ -783,17 +1838,140 @@ pub fn spawn(cache_dir: PathBuf, downloads_dir: PathBuf) -> ProviderHandle {
                                             artwork: s.thumbnail.clone(),
                                         })
                                         .collect();
-                                    let _ = ev.send(Event::SearchDone(tracks));
+                                    let _ = ev.send(Event::SearchDone { seq, tracks });
                                 }
                                 Err(e) => {
-                                    let _ = ev.send(Event::Failed(format!("Search failed: {e}")));
+                                    let _ = ev.send(Event::SearchFailed {
+                                        seq,
+                                        message: format!("Search failed: {e}"),
+                                    });
                                 }
                             }
                         }
+                        Command::SearchAlbums(query, seq) => {
+                            match yt
+                                .search_music(&query, Some(MusicSearchFilter::Albums))
+                                .await
+                            {
+                                Ok(r) => {
+                                    let albums: Vec<crate::track::AlbumRef> = r
+                                        .albums
+                                        .iter()
+                                        .map(|a| crate::track::AlbumRef {
+                                            browse_id: a.browse_id.clone(),
+                                            title: a.title.clone(),
+                                            artist: a.artist.clone(),
+                                            year: a.year.clone(),
+                                            thumbnail: a.thumbnail.clone(),
+                                            track_count: a.track_count,
+                                        })
+                                        .collect();
+                                    let _ = ev.send(Event::AlbumsDone { seq, albums });
+                                }
+                                Err(e) => {
+                                    let _ = ev.send(Event::SearchFailed {
+                                        seq,
+                                        message: format!("Search failed: {e}"),
+                                    });
+                                }
+                            }
+                        }
+                        Command::SearchArtists(query, seq) => {
+                            match yt
+                                .search_music(&query, Some(MusicSearchFilter::Artists))
+                                .await
+                            {
+                                Ok(r) => {
+                                    let artists: Vec<crate::track::ArtistRef> = r
+                                        .artists
+                                        .iter()
+                                        .map(|a| crate::track::ArtistRef {
+                                            browse_id: a.browse_id.clone(),
+                                            name: a.name.clone(),
+                                            subscribers: a.subscribers.clone(),
+                                            thumbnail: a.thumbnail.clone(),
+                                        })
+                                        .collect();
+                                    let _ = ev.send(Event::ArtistsDone { seq, artists });
+                                }
+                                Err(e) => {
+                                    let _ = ev.send(Event::SearchFailed {
+                                        seq,
+                                        message: format!("Search failed: {e}"),
+                                    });
+                                }
+                            }
+                        }
+                        Command::OpenAlbum(browse_id) => {
+                            match yt.get_music_album(&browse_id).await {
+                                Ok(v) => {
+                                    let tracks: Vec<TrackItem> =
+                                        v.tracks.iter().map(track_from_item).collect();
+                                    let _ = ev.send(Event::AlbumLoaded {
+                                        browse_id,
+                                        title: v.title.clone(),
+                                        artist: v.artist.clone(),
+                                        year: v.year.clone(),
+                                        thumbnail: v.thumbnail.clone(),
+                                        tracks,
+                                    });
+                                }
+                                Err(e) => {
+                                    let _ = ev.send(Event::Failed(format!("Album failed: {e}")));
+                                }
+                            }
+                        }
+                        Command::OpenArtist(artist_id) => {
+                            match yt.get_music_artist(&artist_id).await {
+                                Ok(p) => {
+                                    let top: Vec<TrackItem> =
+                                        p.top_songs.iter().map(track_from_item).collect();
+                                    let albums: Vec<crate::track::AlbumRef> = p
+                                        .albums
+                                        .iter()
+                                        .map(|a| crate::track::AlbumRef {
+                                            browse_id: a.browse_id.clone(),
+                                            title: a.title.clone(),
+                                            artist: a.artist.clone(),
+                                            year: a.year.clone(),
+                                            thumbnail: a.thumbnail.clone(),
+                                            track_count: a.track_count,
+                                        })
+                                        .collect();
+                                    let _ = ev.send(Event::ArtistLoaded {
+                                        browse_id: artist_id,
+                                        name: p.name.clone(),
+                                        subscribers: p.subscribers.clone(),
+                                        thumbnail: p.thumbnail.clone(),
+                                        top,
+                                        albums,
+                                    });
+                                }
+                                Err(e) => {
+                                    let _ = ev.send(Event::Failed(format!("Artist failed: {e}")));
+                                }
+                            }
+                        }
+                        Command::AlbumCover { browse_id, url } => {
+                            let (w, h, rgba) =
+                                fetch_artwork(&yt, &url, 512)
+                                    .await
+                                    .unwrap_or((0, 0, Vec::new()));
+                            let _ = ev.send(Event::AlbumArt {
+                                browse_id,
+                                width: w,
+                                height: h,
+                                rgba,
+                            });
+                        }
                         Command::OpenStream(track) => {
+                            // The override decides which source actually
+                            // plays; the original id stays the UI identity
+                            // (events keep reporting track.video_id).
+                            let source_id = effective_id(&overrides, &track.video_id);
                             // A fully cached track plays from disk instantly:
                             // no URL resolve, no stream, no first-byte wait.
-                            let cached = cache.join(format!("{}.mp4", sanitize(&track.video_id)));
+                            let cached = cache.join(format!("{}.mp4", sanitize(&source_id)));
                             if let Ok(meta) = std::fs::metadata(&cached) {
                                 if meta.len() > 1024 {
                                     let _ = ev.send(Event::TrackReady {
@@ -803,10 +1981,10 @@ pub fn spawn(cache_dir: PathBuf, downloads_dir: PathBuf) -> ProviderHandle {
                                     return;
                                 }
                             }
-                            match resolve_stream_url(&yt, &track, &url_cache).await {
+                            match resolve_stream_url(&yt, &source_id, &url_cache).await {
                                 Ok(url) => {
                                     let spool =
-                                        cache.join(format!("{}.stream", sanitize(&track.video_id)));
+                                        cache.join(format!("{}.stream", sanitize(&source_id)));
                                     match StreamBuffer::create(spool) {
                                         Ok(buffer) => {
                                             // Start fetching BEFORE telling the
@@ -815,12 +1993,12 @@ pub fn spawn(cache_dir: PathBuf, downloads_dir: PathBuf) -> ProviderHandle {
                                             // the decoder on the event loop
                                             // froze the app until first bytes.
                                             let yt2 = yt.clone();
-                                            let track2 = track.clone();
+                                            let source2 = source_id.clone();
                                             let b2 = buffer.clone();
                                             let url2 = url.clone();
                                             let uc = Arc::clone(&url_cache);
                                             tokio::spawn(async move {
-                                                fetch_stream(yt2, track2, b2, url2, uc).await
+                                                fetch_stream(yt2, source2, b2, url2, uc).await
                                             });
                                             let b3 = buffer.clone();
                                             let _ = tokio::task::spawn_blocking(move || {
@@ -852,23 +2030,32 @@ pub fn spawn(cache_dir: PathBuf, downloads_dir: PathBuf) -> ProviderHandle {
                             }
                         }
                         Command::LoadDownload(track) => {
-                            let event =
-                                match download_track(&yt, &track, &cache, &ev, &url_cache).await {
-                                    Ok(path) => Event::TrackReady {
-                                        video_id: track.video_id.clone(),
-                                        path,
-                                    },
-                                    Err(message) => Event::TrackFailed {
-                                        video_id: track.video_id.clone(),
-                                        message,
-                                    },
-                                };
+                            let source_id = effective_id(&overrides, &track.video_id);
+                            let event = match download_track(
+                                &yt, &track, &source_id, &cache, &ev, &url_cache,
+                            )
+                            .await
+                            {
+                                Ok(path) => Event::TrackReady {
+                                    video_id: track.video_id.clone(),
+                                    path,
+                                },
+                                Err(message) => Event::TrackFailed {
+                                    video_id: track.video_id.clone(),
+                                    message,
+                                },
+                            };
                             let _ = ev.send(event);
                         }
-                        Command::DownloadTrack(track) => {
+                        Command::DownloadTrack(track, lyrics_order) => {
+                            // Cached under the effective source; the saved
+                            // file keeps the original id (library identity).
+                            let source_id = effective_id(&overrides, &track.video_id);
                             let result = async {
-                                let cached =
-                                    download_track(&yt, &track, &cache, &ev, &url_cache).await?;
+                                let cached = download_track(
+                                    &yt, &track, &source_id, &cache, &ev, &url_cache,
+                                )
+                                .await?;
                                 std::fs::create_dir_all(&downloads)
                                     .map_err(|e| format!("downloads dir: {e}"))?;
                                 let file_name = format!("{}.mp4", sanitize(&track.video_id));
@@ -880,21 +2067,21 @@ pub fn spawn(cache_dir: PathBuf, downloads_dir: PathBuf) -> ProviderHandle {
                                         .map_err(|e| format!("download copy: {e}"))?;
                                 }
                                 // Lyrics sidecar next to the audio so the
-                                // lyrics view works offline for downloads.
-                                // Line timings only (word timings are a
-                                // network-fetch enhancement).
-                                let lyrics_file_name = match fetch_lyrics(&yt, &track).await {
-                                    Some(data) => {
-                                        let name = format!("{}.lrc", sanitize(&track.video_id));
-                                        let text = serialize_lyrics(&data);
-                                        if std::fs::write(downloads.join(&name), text).is_ok() {
-                                            Some(name)
-                                        } else {
-                                            None
+                                // lyrics view works offline for downloads
+                                // (word timings included as enhanced LRC).
+                                let lyrics_file_name =
+                                    match fetch_lyrics(&yt, &track, &lyrics_order).await {
+                                        Some(data) => {
+                                            let name = format!("{}.lrc", sanitize(&track.video_id));
+                                            let text = serialize_lyrics(&data);
+                                            if std::fs::write(downloads.join(&name), text).is_ok() {
+                                                Some(name)
+                                            } else {
+                                                None
+                                            }
                                         }
-                                    }
-                                    None => None,
-                                };
+                                        None => None,
+                                    };
                                 Ok::<_, String>((file_name, lyrics_file_name, size_bytes))
                             }
                             .await;
@@ -915,40 +2102,37 @@ pub fn spawn(cache_dir: PathBuf, downloads_dir: PathBuf) -> ProviderHandle {
                             let _ = ev.send(event);
                         }
                         Command::Artwork(track) => {
-                            if let Some(url) = track.artwork.clone() {
-                                // Always reply (width 0 = failure) so the
-                                // UI pending counter cannot hang.
-                                let (w, h, rgba) = fetch_artwork(&yt, &url, 96).await.unwrap_or((
-                                    0,
-                                    0,
-                                    Vec::new(),
-                                ));
-                                let _ = ev.send(Event::Artwork {
-                                    video_id: track.video_id.clone(),
-                                    width: w,
-                                    height: h,
-                                    rgba,
-                                });
-                            }
+                            // 192 px covers Home cards (~150-172 pt) and
+                            // HiDPI rows; 96 was upscaled into blur.
+                            let url = thumbnail_at(&artwork_url(&track), 192);
+                            // Always reply (width 0 = failure) so the
+                            // UI pending counter cannot hang.
+                            let (w, h, rgba) =
+                                fetch_artwork(&yt, &url, 192)
+                                    .await
+                                    .unwrap_or((0, 0, Vec::new()));
+                            let _ = ev.send(Event::Artwork {
+                                video_id: track.video_id.clone(),
+                                width: w,
+                                height: h,
+                                rgba,
+                            });
                         }
                         Command::HeroArtwork(track) => {
-                            if let Some(url) = track.artwork.clone() {
-                                let big = hi_res_thumbnail(&url);
-                                let (w, h, rgba) = fetch_artwork(&yt, &big, 512).await.unwrap_or((
-                                    0,
-                                    0,
-                                    Vec::new(),
-                                ));
-                                let _ = ev.send(Event::HeroArtwork {
-                                    video_id: track.video_id.clone(),
-                                    width: w,
-                                    height: h,
-                                    rgba,
-                                });
-                            }
+                            let big = thumbnail_at(&artwork_url(&track), 544);
+                            let (w, h, rgba) =
+                                fetch_artwork(&yt, &big, 512)
+                                    .await
+                                    .unwrap_or((0, 0, Vec::new()));
+                            let _ = ev.send(Event::HeroArtwork {
+                                video_id: track.video_id.clone(),
+                                width: w,
+                                height: h,
+                                rgba,
+                            });
                         }
-                        Command::Lyrics(track) => {
-                            let data = fetch_lyrics(&yt, &track).await;
+                        Command::Lyrics(track, lyrics_order) => {
+                            let data = fetch_lyrics(&yt, &track, &lyrics_order).await;
                             let _ = ev.send(Event::LyricsReady {
                                 video_id: track.video_id.clone(),
                                 data,
@@ -957,65 +2141,125 @@ pub fn spawn(cache_dir: PathBuf, downloads_dir: PathBuf) -> ProviderHandle {
                         Command::Prefetch(track) => {
                             // Warm the URL cache for the likely next track;
                             // a failure is silent (the real open retries).
-                            let _ = resolve_stream_url(&yt, &track, &url_cache).await;
+                            let source_id = effective_id(&overrides, &track.video_id);
+                            let _ = resolve_stream_url(&yt, &source_id, &url_cache).await;
                         }
-                        Command::Related(track) => {
-                            let query = format!("{} radio", track.artist);
-                            let mut tracks: Vec<TrackItem> = match yt
-                                .search_music(&query, Some(MusicSearchFilter::Songs))
-                                .await
+                        Command::SetOverrides(list) => {
+                            if let Ok(mut map) = overrides.lock() {
+                                map.clear();
+                                map.extend(list);
+                            }
+                        }
+                        Command::Related(track, round, taste) => {
+                            // The YT Music related list is the real
+                            // genre/vibe pool for this song (the watch-next
+                            // panel proved useless live: automix errors and
+                            // the plain panel holds only the seed).
+                            let mut pool: Vec<TrackItem> = Vec::new();
+                            // 1. The real radio queue: /next with the
+                            // RDAMVM playlist, paged with continuations so
+                            // replays of the same song go deeper.
+                            let (token, queue_pl) = radio
+                                .lock()
+                                .ok()
+                                .and_then(|m| m.get(&track.video_id).cloned())
+                                .map(|(t, p)| (Some(t), Some(p)))
+                                .unwrap_or((None, None));
+                            match fetch_up_next_page(
+                                &yt,
+                                &track.video_id,
+                                token.as_deref(),
+                                queue_pl.as_deref(),
+                            )
+                            .await
                             {
-                                Ok(r) => r
-                                    .songs
-                                    .iter()
-                                    .map(|s| TrackItem {
-                                        video_id: s.video_id.clone(),
-                                        title: s.title.clone(),
-                                        artist: s
-                                            .artists
-                                            .iter()
-                                            .map(|a| a.name.as_str())
-                                            .collect::<Vec<_>>()
-                                            .join(", "),
-                                        album: s.album.as_ref().map(|a| a.title.clone()),
-                                        duration_secs: s
-                                            .duration
-                                            .as_deref()
-                                            .and_then(TrackItem::parse_duration),
-                                        duration: s.duration.clone(),
-                                        artwork: s.thumbnail.clone(),
-                                    })
-                                    .collect(),
-                                Err(_) => Vec::new(),
-                            };
-                            if tracks.is_empty() && !track.artist.trim().is_empty() {
+                                Ok(page) => {
+                                    if let Some(token) = page.continuation {
+                                        if let Ok(mut m) = radio.lock() {
+                                            let queue =
+                                                page.playlist_id.or(queue_pl).unwrap_or_else(
+                                                    || format!("RDAMVM{}", track.video_id),
+                                                );
+                                            m.insert(track.video_id.clone(), (token, queue));
+                                        }
+                                    }
+                                    pool = page.tracks;
+                                    logging::audio_always(format!(
+                                        "smart queue: {} tracks from the automix radio",
+                                        pool.len()
+                                    ));
+                                }
+                                Err(e) => {
+                                    logging::audio_always(format!("automix radio unavailable: {e}"))
+                                }
+                            }
+                            // 2. The related list fills in when the radio
+                            // gave nothing.
+                            if pool.is_empty() {
+                                match yt.music().get_related(&track.video_id).await {
+                                    Ok(nodes) => pool = smart_from_related(&track, &nodes),
+                                    Err(e) => logging::audio_always(format!(
+                                        "related list unavailable: {e}"
+                                    )),
+                                }
+                            }
+                            let radio_ok = !pool.is_empty();
+                            // Drift: when this seed's pool has mostly been
+                            // served, expand from the last served track so
+                            // the radio moves on instead of repeating.
+                            let served_snapshot: Vec<String> = served
+                                .lock()
+                                .ok()
+                                .and_then(|m| m.get(&track.video_id).cloned())
+                                .unwrap_or_default();
+                            let fresh_count = pool
+                                .iter()
+                                .filter(|t| !served_snapshot.contains(&t.video_id))
+                                .count();
+                            if fresh_count < 7 {
+                                if let Some(drift_id) = served_snapshot.last() {
+                                    if let Ok(nodes) = yt.music().get_related(drift_id).await {
+                                        pool.extend(smart_from_related(&track, &nodes));
+                                        logging::audio_always(
+                                            "smart queue: drifting to the next radio seed",
+                                        );
+                                    }
+                                }
+                            }
+                            let mut own: Vec<TrackItem> = Vec::new();
+                            if pool.len() < 20 && !track.artist.trim().is_empty() {
                                 if let Ok(r) = yt
                                     .search_music(&track.artist, Some(MusicSearchFilter::Songs))
                                     .await
                                 {
-                                    tracks = r
-                                        .songs
-                                        .iter()
-                                        .map(|s| TrackItem {
-                                            video_id: s.video_id.clone(),
-                                            title: s.title.clone(),
-                                            artist: s
-                                                .artists
-                                                .iter()
-                                                .map(|a| a.name.as_str())
-                                                .collect::<Vec<_>>()
-                                                .join(", "),
-                                            album: s.album.as_ref().map(|a| a.title.clone()),
-                                            duration_secs: s
-                                                .duration
-                                                .as_deref()
-                                                .and_then(TrackItem::parse_duration),
-                                            duration: s.duration.clone(),
-                                            artwork: s.thumbnail.clone(),
-                                        })
-                                        .collect();
+                                    own = r.songs.iter().map(track_from_item).collect();
                                 }
                             }
+                            let tracks = if radio_ok {
+                                let mut guard = served.lock().unwrap_or_else(|p| p.into_inner());
+                                let list = guard.entry(track.video_id.clone()).or_default();
+                                let out =
+                                    merge_smart_queue(&track, pool, &own, &taste, list, round);
+                                logging::audio_always(format!(
+                                    "smart queue: {} fresh tracks (round {round}, \
+                                     {} served so far)",
+                                    out.len(),
+                                    list.len()
+                                ));
+                                out
+                            } else {
+                                // Radio and related both unavailable: the old
+                                // search merge.
+                                let mut radio_results: Vec<TrackItem> = Vec::new();
+                                let query = format!("{} radio", track.artist);
+                                if let Ok(r) = yt
+                                    .search_music(&query, Some(MusicSearchFilter::Songs))
+                                    .await
+                                {
+                                    radio_results = r.songs.iter().map(track_from_item).collect();
+                                }
+                                merge_related(&track, &own, &radio_results, round)
+                            };
                             let _ = ev.send(Event::RelatedResults {
                                 for_video_id: track.video_id.clone(),
                                 tracks,
@@ -1058,18 +2302,33 @@ mod tests {
             },
             LyricLine {
                 start: 63.25,
-                text: "Again".to_string(),
-                words: Vec::new(),
+                text: "Again now".to_string(),
+                words: vec![
+                    LyricWord {
+                        start: 63.25,
+                        text: "Again ".to_string(),
+                    },
+                    LyricWord {
+                        start: 64.0,
+                        text: "now".to_string(),
+                    },
+                ]
+                .into_iter()
+                .collect::<Vec<_>>(),
             },
         ]);
         let text = serialize_lyrics(&data);
         assert!(text.contains("[00:12.50]Hello world"));
-        assert!(text.contains("[01:03.25]Again"));
+        assert!(text.contains("[01:03.25]<01:03.25>Again <01:04.00>now"));
         match parse_downloaded_lyrics(&text) {
             LyricsData::Timed(lines) => {
                 assert_eq!(lines.len(), 2);
                 assert!((lines[0].start - 12.5).abs() < 1e-9);
                 assert!((lines[1].start - 63.25).abs() < 1e-9);
+                // Word timings survive the sidecar round trip.
+                assert_eq!(lines[1].words.len(), 2);
+                assert_eq!(lines[1].words[0].text, "Again ");
+                assert!((lines[1].words[1].start - 64.0).abs() < 1e-9);
             }
             _ => panic!("expected timed"),
         }
@@ -1084,6 +2343,304 @@ mod tests {
     }
 
     #[test]
+    fn parse_ttml_words_spaces_and_roles() {
+        let ttml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<tt xmlns="http://www.w3.org/ns/ttml" xmlns:ttm="http://www.w3.org/ns/ttml#metadata"
+    xmlns:itunes="http://itunes.apple.com/lyric-ttml-extensions" itunes:timing="Word">
+<body>
+<p begin="00:01.000" end="00:03.500" ttm:agent="v1">
+  <span begin="00:01.000" end="00:01.800">Just </span>
+  <span begin="00:01.900" end="00:02.300">a</span>
+  <span begin="00:02.400" end="00:03.500">test</span>
+  <span ttm:role="x-translation" xml:lang="zh-CN">测试</span>
+</p>
+<p begin="5.5s" end="7s">Line only</p>
+</body></tt>"#;
+        let lines = parse_ttml(ttml).expect("ttml parses");
+        assert_eq!(lines.len(), 2);
+        assert!((lines[0].start - 1.0).abs() < 1e-9);
+        assert_eq!(lines[0].text, "Just a test");
+        assert_eq!(lines[0].words.len(), 3, "translation span is skipped");
+        assert_eq!(lines[0].words[0].text, "Just");
+        assert_eq!(lines[0].words[1].text, " a", "space rides the next word");
+        assert!((lines[0].words[2].start - 2.4).abs() < 1e-9);
+        assert!((lines[1].start - 5.5).abs() < 1e-9);
+        assert!(lines[1].words.is_empty(), "line-only TTML has no words");
+    }
+
+    #[test]
+    fn yt_dlp_output_parsing() {
+        assert_eq!(
+            first_stream_url("https://rr1.googlevideo.com/x?expire=1\n").as_deref(),
+            Some("https://rr1.googlevideo.com/x?expire=1")
+        );
+        // Multiple lines: the first URL wins; noise is ignored.
+        assert_eq!(
+            first_stream_url("WARNING: x\nhttps://a/one\nhttps://a/two\n").as_deref(),
+            Some("https://a/one")
+        );
+        assert_eq!(first_stream_url("ERROR: nope\n"), None);
+    }
+
+    #[test]
+    fn thumbnail_urls_are_upscaled_safely() {
+        // YT Music thumbnail spec: rewritten to the requested size.
+        assert_eq!(
+            thumbnail_at(
+                "https://lh3.googleusercontent.com/abc=w120-h120-l90-rj",
+                192
+            ),
+            "https://lh3.googleusercontent.com/abc=w192-h192-l90-rj"
+        );
+        // Non-size query params stay untouched (never corrupt a URL).
+        assert_eq!(
+            thumbnail_at("https://i.ytimg.com/vi/x/hqdefault.jpg?sqp=abc", 192),
+            "https://i.ytimg.com/vi/x/hqdefault.jpg?sqp=abc"
+        );
+        assert_eq!(thumbnail_at("https://x/y.jpg", 192), "https://x/y.jpg");
+    }
+
+    #[test]
+    fn merge_related_interleaves_and_dedupes() {
+        let mk = |id: &str, artist: &str| TrackItem {
+            video_id: id.to_string(),
+            title: format!("Song {id}"),
+            artist: artist.to_string(),
+            album: None,
+            album_id: None,
+            artist_id: None,
+            duration: None,
+            duration_secs: None,
+            artwork: None,
+        };
+        let seed = mk("seed", "Seed Artist");
+        let own = vec![mk("o1", "Seed Artist"), mk("dup", "Other")];
+        let radio = vec![
+            mk("r1", "Similar"),
+            mk("dup", "Other"),
+            mk("o1", "Seed Artist"),
+            mk("r2", "Similar2"),
+        ];
+        let merged = merge_related(&seed, &own, &radio, 0);
+        let ids: Vec<&str> = merged.iter().map(|t| t.video_id.as_str()).collect();
+        assert_eq!(ids, ["o1", "r1", "dup", "r2"]);
+        // A new round yields a different order after the lead: replaying
+        // the same song must not add the same songs again.
+        let again = merge_related(&seed, &own, &radio, 1);
+        let ids2: Vec<&str> = again.iter().map(|t| t.video_id.as_str()).collect();
+        assert_eq!(ids2[0], "o1", "the seed artist's song always leads");
+        assert_ne!(ids2, ids, "but the rest rotates between replays");
+        // The seed itself never comes back as a related track.
+        let own = vec![mk("seed", "Seed Artist")];
+        assert!(merge_related(&seed, &own, &[], 0).is_empty());
+    }
+
+    #[test]
+    #[ignore = "live network probe: prints two pages of the automix radio"]
+    fn probe_automix_radio() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let yt = Innertube::new().await.unwrap();
+            let r = yt
+                .search_music("daft punk one more time", Some(MusicSearchFilter::Songs))
+                .await
+                .unwrap();
+            let seed = track_from_item(&r.songs[0]);
+            println!("SEED: {} / {} / {}", seed.video_id, seed.title, seed.artist);
+            match yt.music().get_lyrics(&seed.video_id).await {
+                Ok(l) => println!(
+                    "LYRICS: synced={} len={} first={:?}",
+                    l.is_synced,
+                    l.lyrics_text.len(),
+                    l.lyrics_text.lines().next()
+                ),
+                Err(e) => println!("LYRICS ERR: {e}"),
+            }
+            let page1 = fetch_up_next_page(&yt, &seed.video_id, None, None)
+                .await
+                .unwrap();
+            let token = page1.continuation.clone();
+            let playlist = page1.playlist_id.clone();
+            println!(
+                "PAGE 1: {} tracks, token {}, playlist {:?}",
+                page1.tracks.len(),
+                token.is_some(),
+                playlist
+            );
+            for t in page1.tracks.iter().take(10) {
+                println!("  {} | {} | {}", t.video_id, t.title, t.artist);
+            }
+            if let Some(token) = token {
+                let page2 =
+                    fetch_up_next_page(&yt, &seed.video_id, Some(&token), playlist.as_deref())
+                        .await
+                        .unwrap();
+                println!("PAGE 2: {} tracks", page2.tracks.len());
+                let overlap = page2
+                    .tracks
+                    .iter()
+                    .filter(|t| page1.tracks.iter().any(|p| p.video_id == t.video_id))
+                    .count();
+                println!("OVERLAP page1/page2: {overlap}");
+                for t in page2.tracks.iter().take(8) {
+                    println!("  {} | {} | {}", t.video_id, t.title, t.artist);
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn parses_up_next_panel_and_continuation() {
+        let raw = serde_json::json!({
+            "contents": { "singleColumnMusicWatchNextResultsRenderer": {
+                "playlistPanelRenderer": {
+                    "contents": [
+                        { "playlistPanelVideoRenderer": {
+                            "videoId": "seed",
+                            "title": { "runs": [ { "text": "Seed" } ] },
+                            "lengthText": { "runs": [ { "text": "3:20" } ] }
+                        } },
+                        { "playlistPanelVideoRenderer": {
+                            "videoId": "a1",
+                            "title": { "runs": [ { "text": "A1" } ] },
+                            "longBylineText": { "runs": [ { "text": "Artist One" } ] },
+                            "lengthText": { "runs": [ { "text": "4:01" } ] }
+                        } },
+                        { "playlistPanelVideoRenderer": {
+                            "videoId": "short",
+                            "title": { "runs": [ { "text": "Short" } ] },
+                            "lengthText": { "runs": [ { "text": "0:15" } ] }
+                        } }
+                    ],
+                    "continuations": [
+                        { "nextRadioContinuationData": { "continuation": "tok123" } }
+                    ]
+                }
+            } }
+        });
+        let page = up_next_from_raw(&raw).unwrap();
+        assert_eq!(page.continuation.as_deref(), Some("tok123"));
+        assert_eq!(page.playlist_id, None);
+        let tracks = page.tracks;
+        let ids: Vec<&str> = tracks.iter().map(|t| t.video_id.as_str()).collect();
+        assert_eq!(ids, ["seed", "a1"], "shorts are dropped");
+        assert_eq!(tracks[1].artist, "Artist One");
+        assert_eq!(tracks[1].duration_secs, Some(241));
+    }
+
+    #[test]
+    fn related_list_maps_and_filters() {
+        let mk = |id: &str, artist: &str| TrackItem {
+            video_id: id.to_string(),
+            title: format!("Song {id}"),
+            artist: artist.to_string(),
+            album: None,
+            album_id: None,
+            artist_id: None,
+            duration: None,
+            duration_secs: None,
+            artwork: None,
+        };
+        let item = |id: &str, dur: &str| MusicResponsiveListItemNode {
+            id: Some(id.to_string()),
+            title: format!("Song {id}"),
+            duration: Some(dur.to_string()),
+            ..Default::default()
+        };
+        let seed = mk("seed", "Seed Artist");
+        let nodes = [
+            item("seed", "3:20"),  // the seed itself
+            item("short", "0:20"), // short: dropped
+            item("s1", "3:05"),
+            item("s1", "3:05"), // duplicate
+            item("s2", "4:10"),
+        ];
+        let smart = smart_from_items(&seed, nodes.iter());
+        let ids: Vec<&str> = smart.iter().map(|t| t.video_id.as_str()).collect();
+        assert_eq!(ids, ["s1", "s2"]);
+    }
+
+    #[test]
+    fn smart_queue_replay_serves_fresh_tracks() {
+        let mk = |id: &str, artist: &str| TrackItem {
+            video_id: id.to_string(),
+            title: format!("Song {id}"),
+            artist: artist.to_string(),
+            album: None,
+            album_id: None,
+            artist_id: None,
+            duration: None,
+            duration_secs: None,
+            artwork: None,
+        };
+        let seed = mk("seed", "Seed Artist");
+        let pool: Vec<TrackItem> = (0..30)
+            .map(|i| {
+                mk(
+                    &format!("p{i}"),
+                    if i % 3 == 0 { "Liked Artist" } else { "Other" },
+                )
+            })
+            .collect();
+        let taste = vec![("likedartist".to_string(), 50u32)];
+        let mut served: Vec<String> = Vec::new();
+        let first = merge_smart_queue(&seed, pool.clone(), &[], &taste, &mut served, 0);
+        assert_eq!(first.len(), 20);
+        assert_eq!(served.len(), 20);
+        // Replaying the same song serves only tracks the first pass did not.
+        let second = merge_smart_queue(&seed, pool.clone(), &[], &taste, &mut served, 1);
+        assert_eq!(second.len(), 10);
+        for t in &second {
+            assert!(
+                !first.iter().any(|x| x.video_id == t.video_id),
+                "replay must serve fresh tracks"
+            );
+        }
+        // The pool is exhausted: the memory resets instead of going silent.
+        let third = merge_smart_queue(&seed, pool.clone(), &[], &taste, &mut served, 2);
+        assert!(!third.is_empty());
+    }
+
+    #[test]
+    fn parse_lastwave_word_json() {
+        let track = TrackItem {
+            video_id: "x".to_string(),
+            title: "Wildest Dreams".to_string(),
+            artist: "Taylor Swift".to_string(),
+            album: None,
+            album_id: None,
+            artist_id: None,
+            duration: None,
+            duration_secs: Some(219),
+            artwork: None,
+        };
+        let v: serde_json::Value = serde_json::from_str(
+            r#"{"title":"Wildest Dreams","artist":"Taylor Swift","syncType":"word",
+                "lines":[{"start":14386,"end":16564,"text":"He said",
+                          "words":[{"text":"He ","start":14386},{"text":"said","start":14478}]}]}"#,
+        )
+        .unwrap();
+        match parse_lastwave(&v, &track) {
+            Some(LyricsData::Timed(lines)) => {
+                assert_eq!(lines.len(), 1);
+                assert!((lines[0].start - 14.386).abs() < 1e-9);
+                assert_eq!(lines[0].words.len(), 2);
+                assert!((lines[0].words[1].start - 14.478).abs() < 1e-9);
+            }
+            _ => panic!("expected word-timed lyrics"),
+        }
+        // A response for a different song is rejected, not displayed.
+        let other: serde_json::Value = serde_json::from_str(
+            r#"{"title":"Completely Different","artist":"Someone Else","lines":[]}"#,
+        )
+        .unwrap();
+        assert!(parse_lastwave(&other, &track).is_none());
+    }
+
+    #[test]
     fn parse_lyricsfile_words() {
         let yaml = "version: '1.0'\nmetadata:\n  title: 'X'\nlines:\n  - text: 'A synchronized lyric line'\n    start_ms: 12000\n    end_ms: 15500\n    words:\n      - text: 'A '\n        start_ms: 12000\n      - text: 'line'\n        start_ms: 14000\n";
         let lines = parse_lyricsfile(yaml).expect("lyricsfile parses");
@@ -1092,5 +2649,35 @@ mod tests {
         assert_eq!(lines[0].words.len(), 2);
         assert_eq!(lines[0].words[1].text, "line");
         assert!((lines[0].words[1].start - 14.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn cache_cap_evicts_stale_stream_spools() {
+        let dir = std::env::temp_dir().join(format!("oopylo-cap-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let old_stream = dir.join("old.stream");
+        let keep_stream = dir.join("keep.stream");
+        let old_mp4 = dir.join("old.mp4");
+        std::fs::write(&old_stream, vec![0u8; 64]).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        std::fs::write(&old_mp4, vec![0u8; 64]).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        std::fs::write(&keep_stream, vec![0u8; 64]).unwrap();
+
+        let prev = CACHE_CAP_SETTING.swap(70, Ordering::Relaxed);
+        enforce_cache_cap(&dir, &keep_stream);
+        CACHE_CAP_SETTING.store(prev, Ordering::Relaxed);
+
+        assert!(!old_stream.exists(), "oldest .stream should be evicted");
+        assert!(!old_mp4.exists(), "oldest .mp4 should be evicted");
+        assert!(
+            keep_stream.exists(),
+            "kept spool file must never be evicted"
+        );
+
+        cleanup_stale_spools(&dir);
+        assert!(!keep_stream.exists(), "startup cleanup removes .stream");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

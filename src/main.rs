@@ -4,23 +4,37 @@
 
 mod anim;
 mod audio;
+mod browse_pages;
+mod discovery;
+mod dsp;
+mod events;
+mod home;
+mod layout;
 mod library;
 mod logging;
 mod lyrics;
 mod media;
 mod now_playing;
+mod palette;
 mod playback;
 mod player;
+mod player_ui;
 mod provider;
 mod queue;
 mod rows;
+mod search_page;
+mod seek_bar;
 mod settings;
 mod settings_page;
+mod shortcuts;
 mod sidebar;
 mod stream;
+mod studio;
 mod theme;
+mod titlebar;
 mod track;
 mod transport;
+mod ui_kit;
 mod views;
 
 #[cfg(test)]
@@ -30,13 +44,12 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::time::Duration;
 
-use rust_glass::input::Key;
 use rust_glass::prelude::*;
 
 use audio::AudioEngine;
 use library::Library;
 use media::MediaIntegration;
-use provider::{Command, Event, ProviderHandle};
+use provider::{Command, ProviderHandle};
 use rows::{RowAction, RowKind};
 use track::{LyricsData, TrackItem};
 use transport::{Recovery, ResumePoint, Transport, TransportState};
@@ -59,6 +72,10 @@ const F_HISTORY: usize = 6;
 const F_DOWNLOADS: usize = 7;
 const F_SETTINGS: usize = 8;
 const F_PLAYLIST_BASE: usize = 9;
+/// Browse pages (provider album/artist) sit above the playlist range so
+/// playlist index arithmetic (`folder - F_PLAYLIST_BASE`) never collides.
+pub(crate) const F_ALBUM: usize = 100;
+pub(crate) const F_ARTIST: usize = 101;
 
 /// Width of the compact icon rail, in points.
 pub(crate) const RAIL_W: f32 = 72.0;
@@ -73,13 +90,56 @@ struct UndoState {
     history: Option<Vec<crate::library::HistoryEntry>>,
     favorites: Option<Vec<TrackItem>>,
     playlist: Option<(usize, Vec<TrackItem>)>,
+    /// A whole deleted playlist and the index it occupied, restored
+    /// exactly (name, order and tracks) by Undo.
+    deleted_playlist: Option<(usize, crate::library::Playlist)>,
     downloads: Option<Vec<crate::library::DownloadRecord>>,
     at: f64,
 }
 
-/// Fingerprint of home_picks inputs: (day, history, favorites, queue,
-/// playlist tracks, downloads, excluded track id).
-type HomePicksKey = (u64, usize, usize, usize, usize, usize, Option<String>);
+/// Fingerprint of Home discovery inputs: (day seed, reshuffle nonce,
+/// history len for exclusions, favorites, queue, playlist tracks,
+/// downloads, related count, variety bits).
+type HomePicksKey = (u64, u64, usize, usize, usize, usize, usize, usize, u32);
+
+/// How many artists get a related-radio expansion for Home.
+const HOME_RELATED_SEEDS: usize = 4;
+
+/// Whether a search response is still the latest submitted query. Each
+/// submit bumps `search_seq`; responses carrying an older sequence are
+/// stale (a newer keystroke superseded them) and must be dropped.
+pub(crate) fn search_response_is_current(seq: u64, latest_seq: u64) -> bool {
+    seq == latest_seq
+}
+
+/// Search results category on the Search page.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) enum SearchCat {
+    #[default]
+    Songs,
+    Albums,
+    Artists,
+}
+
+/// Open album page (browse id) state.
+pub(crate) struct AlbumPage {
+    browse_id: String,
+    title: String,
+    artist: Option<String>,
+    year: Option<String>,
+    tracks: Vec<TrackItem>,
+    loading: bool,
+}
+
+/// Open artist page state.
+pub(crate) struct ArtistPage {
+    browse_id: String,
+    name: String,
+    subscribers: Option<String>,
+    top: Vec<TrackItem>,
+    albums: Vec<crate::track::AlbumRef>,
+    loading: bool,
+}
 
 struct OopyloApp {
     query: String,
@@ -92,6 +152,9 @@ struct OopyloApp {
     settings_path: PathBuf,
     /// OS appearance, from the window when known (Auto theme follows it).
     os_dark: bool,
+    /// Native window handle when we own the chrome (Windows). None in
+    /// headless tests and on Linux, which keeps native decorations.
+    hwnd: Option<isize>,
     /// Scratch text fields for settings (persist across frames).
     download_folder_edit: String,
     import_path_edit: String,
@@ -99,6 +162,18 @@ struct OopyloApp {
     confirm_reset: bool,
     /// `?` shortcuts overlay is open.
     show_shortcuts: bool,
+    /// `Ctrl+K` command palette state.
+    show_palette: bool,
+    palette_query: String,
+    palette_sel: usize,
+    palette_focus_next: bool,
+    /// Floating Audio Studio modal (EQ, Nightcore, Sped Up, Reverb, Speed, Bass).
+    show_studio: bool,
+    /// Inline filter text for Favorites and History pages.
+    /// Per-page list filters: each page keeps its own text, so a filter
+    /// typed on Favorites does not carry into History.
+    favorites_filter: String,
+    history_filter: String,
     /// Sleep timer deadline in ctx.time seconds (None = off).
     sleep_at: Option<f64>,
     /// Sleep at the end of the current track instead.
@@ -138,9 +213,20 @@ struct OopyloApp {
     recovery_due: Option<f64>,
     /// Whether the pending recovery retry uses the whole-file download.
     recovery_use_download: bool,
+    /// True once the current track has attempted the whole-file download fallback.
+    track_tried_download: bool,
+    /// Auto-skip loop guard: consecutive failed tracks & their video IDs.
+    /// Cleared only after >= 2 s of healthy playback past `skip_reset_at`,
+    /// or by a manual play/Retry (see `reset_skip_guard`).
+    consecutive_failures: usize,
+    failed_skip_ids: HashSet<String>,
+    skip_reset_at: Option<Duration>,
     /// Position where the last recovery resumed; the budget resets only
     /// after 30 s of healthy playback past it.
     healthy_from: Option<Duration>,
+    /// Stall watchdog: (ctx.time, audio position) of the last progress
+    /// while Reconnecting/Buffering. Cleared whenever playback is healthy.
+    stall_check: Option<(f64, Duration)>,
     /// Set when a Repeat reload was issued: if the source ends again with no
     /// audible progress, stop instead of reloading forever.
     repeat_guard_id: Option<String>,
@@ -174,13 +260,53 @@ struct OopyloApp {
     lyrics_wrap_cache: Option<crate::lyrics::LyricsWrapCache>,
     /// Audio output devices, enumerated on entering Settings (not per frame).
     devices_cache: Vec<(String, bool)>,
-    /// Fingerprint of the inputs home_picks was last computed from.
+    /// Cached Settings-page disk readouts: (value, ctx.time when refreshed).
+    cache_size_mb: f64,
+    cache_size_at: f64,
+    log_tail: Vec<String>,
+    log_tail_at: f64,
+    /// Previous frame's card/row centers for keyboard focus scrolling.
+    focus_centers: Vec<(usize, f32)>,
+    /// Fingerprint of the inputs Home discovery was last computed from.
     home_key: Option<HomePicksKey>,
+    /// Related-radio batches for Home, in request order: (seed, tracks).
+    home_related: Vec<(TrackItem, Vec<TrackItem>)>,
+    /// "Because you like X" shelves from the latest feed build.
+    home_because: Vec<(String, Vec<TrackItem>)>,
+    /// Seeds already requested (never re-fetch the same seed).
+    home_related_requested: HashSet<String>,
+    /// Reshuffle nonce mixed into the day seed.
+    home_seed_nonce: u64,
     /// Query of the in-flight search (keys the result cache on completion).
     pending_query: Option<String>,
     /// Last completed search: re-submitting it shows results instantly
     /// while the fresh request runs.
     last_search: Option<(String, Vec<TrackItem>)>,
+    /// Search category: Songs rows, Albums cards, or Artists cards.
+    search_cat: SearchCat,
+    album_results: Vec<crate::track::AlbumRef>,
+    artist_results: Vec<crate::track::ArtistRef>,
+    /// Open album page (browse id) state.
+    album_page: Option<AlbumPage>,
+    /// Open artist page state.
+    artist_page: Option<ArtistPage>,
+    /// Cover art uploaded for album pages, keyed by browse id.
+    album_art: HashMap<String, ImageId>,
+    album_art_requested: HashSet<String>,
+    /// Folder to return to when closing a browse page with Esc.
+    browse_from: usize,
+    /// Keyboard focus inside the current page's track list (visible index).
+    list_focus: Option<usize>,
+    /// Keyboard focus over Home's cards (flat index across quick tiles and
+    /// shelves), the count drawn last frame, and a one-shot Enter flag.
+    home_focus: Option<usize>,
+    home_focus_len: usize,
+    home_activate: bool,
+    /// Selected Settings category tab (index into SETTINGS_TABS).
+    settings_tab: usize,
+    /// Visible index -> library index for pages that filter (Favorites,
+    /// History). Empty means identity.
+    list_focus_map: Vec<usize>,
     vol_dragging: bool,
     media: MediaIntegration,
     sidebar_open: bool,
@@ -200,7 +326,14 @@ struct OopyloApp {
     search_focused: bool,
     /// Grace frames keeping the recent-search popup alive while a click lands.
     search_suggest_grace: u8,
-    /// Debounced live search state.
+    /// Debounced live search state (decoupled from audio `loading`).
+    search_loading: bool,
+    search_in_flight: usize,
+    /// Monotonic search sequence: only the latest response is applied.
+    search_seq: u64,
+    /// Instant local matches for the current query (recomputed per
+    /// keystroke), shown while remote results are still loading.
+    local_matches: Vec<TrackItem>,
     live_search_prev: String,
     live_search_due: Option<f64>,
     /// Extracted vibrant accent RGB from the current track's hero artwork.
@@ -209,8 +342,24 @@ struct OopyloApp {
     automix_pending_fade_in: bool,
     automix_fade_in_at: Option<f64>,
     automix_prefetched_id: Option<String>,
-    /// Last track ID for which Smart Queue requested related songs.
+    /// Last track ID for which Smart Queue requested related songs (cleared
+    /// on every playback start so a replay requests a fresh, rotated batch).
+    /// Per-seed memory of tracks Smart Queue already handed to the queue,
+    /// so a replay serves fresh material (provider-side).
     smart_queue_for_id: Option<String>,
+    /// Queue entries added by Smart Queue in this listening cycle. A new
+    /// explicit pick removes the unplayed remainder so the queue really
+    /// changes instead of growing forever.
+    smart_added: HashSet<String>,
+    /// Monotonic Smart Queue request counter: rotates each related batch so
+    /// replaying one song keeps yielding different additions.
+    smart_queue_round: u64,
+    /// Related songs last fetched, keyed by the track they were for:
+    /// candidate sources for the "other versions" picker.
+    related_cache: Option<(String, Vec<TrackItem>)>,
+    /// The track whose "other versions" picker is open, and its candidates.
+    sibling_target: Option<TrackItem>,
+    sibling_picks: Vec<TrackItem>,
     /// Any text field had focus this frame: plain keys (Space, arrows,
     /// '/', '?') must go to the field, not to playback shortcuts.
     text_focus: bool,
@@ -221,12 +370,44 @@ struct OopyloApp {
     /// Lyrics corner controls idle tracking (ctx.time of last activity).
     lyrics_last_active: f64,
     prev_folder: usize,
+    /// Navigation history for Esc (most recent last, capped): Esc steps
+    /// back instead of always jumping to Search.
+    back_stack: Vec<usize>,
     /// Queue drag-reorder state (handle drags; see rows.rs Drag* actions).
     drag_idx: Option<usize>,
     drag_pointer_y: Option<f32>,
     queue_centers: Vec<(usize, f32)>,
     debug_printed: bool,
     last_screen: (f32, f32),
+    /// Pointer activity tracking for the player's idle fade (last
+    /// position seen and when it last moved, in ctx.time seconds).
+    last_pointer_pos: Option<(f32, f32)>,
+    pointer_idle_since: f64,
+    /// Right-hand action block rect from the last bar draw (idle-fade
+    /// hover snap-back checks the previous frame's rect).
+    player_right_rect: Option<Rect>,
+    /// Settings > Seek bar live preview: drag position (seconds of a
+    /// fake 200s track), simulated transport state index
+    /// (0 Playing / 1 Paused / 2 Buffering), and the last frame time
+    /// used to advance the preview while "playing".
+    seek_preview_secs: f32,
+    seek_preview_state: usize,
+    seek_preview_last_t: f64,
+    /// Geometry captures for layout-invariant tests (test builds only).
+    #[cfg(test)]
+    last_player_rect: Option<Rect>,
+    #[cfg(test)]
+    last_play_rect: Option<Rect>,
+    #[cfg(test)]
+    last_sleep_rect: Option<Rect>,
+    #[cfg(test)]
+    last_title_rect: Option<Rect>,
+    #[cfg(test)]
+    last_retry_rect: Option<Rect>,
+    #[cfg(test)]
+    last_fade_rect: Option<Rect>,
+    #[cfg(test)]
+    last_side_rect: Option<Rect>,
 }
 
 impl OopyloApp {
@@ -239,12 +420,24 @@ impl OopyloApp {
 
     /// Construct with explicit persistence paths (tests use temp files).
     fn with_paths(library_path: PathBuf, settings_path: PathBuf) -> Self {
-        let library = Library::load(&library_path);
-        let settings = settings::Settings::load(&settings_path);
+        // First run means "no file before loading": a damaged file is moved
+        // aside during load, which must not make us overwrite the volume of
+        // a library that was just restored from its backup.
+        let first_run = !library_path.exists();
+        let (library, library_notice) = Library::load(&library_path);
+        let (settings, settings_notice) = settings::Settings::load(&settings_path);
         logging::set_verbose_audio(settings.audio.verbose_audio_logging);
+        for n in [&library_notice, &settings_notice].into_iter().flatten() {
+            logging::log("load", n);
+        }
+        let startup_notice = [library_notice, settings_notice]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join(" · ");
         let mut library = library;
         // First run: start from the user's configured defaults.
-        if !library_path.exists() {
+        if first_run {
             library.volume = settings.playback.default_volume;
             library.lyrics_offset = settings.lyrics.default_offset;
         }
@@ -259,6 +452,8 @@ impl OopyloApp {
             .download_folder
             .clone()
             .unwrap_or_else(downloads_dir);
+        let audio = AudioEngine::new(device.as_deref());
+        audio.set_dsp(&settings.audio);
         Self {
             query: String::new(),
             results: Vec::new(),
@@ -268,11 +463,19 @@ impl OopyloApp {
             settings,
             settings_path,
             os_dark: false,
+            hwnd: None,
             download_folder_edit: String::new(),
             import_path_edit: String::new(),
             confirm_clear_cache: false,
             confirm_reset: false,
             show_shortcuts: false,
+            show_palette: false,
+            palette_query: String::new(),
+            palette_sel: 0,
+            palette_focus_next: false,
+            show_studio: false,
+            favorites_filter: String::new(),
+            history_filter: String::new(),
             sleep_at: None,
             sleep_at_track_end: false,
             lyrics_immersive: false,
@@ -286,7 +489,7 @@ impl OopyloApp {
             last_scrub_seek: 0.0,
             current_track: None,
             queue_pos: None,
-            status: String::new(),
+            status: startup_notice,
             loading: false,
             folder: F_SEARCH,
             seek_secs: 0.0,
@@ -295,9 +498,14 @@ impl OopyloApp {
             recovery: Recovery::new(3),
             recovery_due: None,
             recovery_use_download: false,
+            track_tried_download: false,
+            consecutive_failures: 0,
+            failed_skip_ids: HashSet::new(),
+            skip_reset_at: None,
             healthy_from: None,
+            stall_check: None,
             repeat_guard_id: None,
-            audio: AudioEngine::new(device.as_deref()),
+            audio,
             provider: provider::spawn(cache_dir(), dl_dir.clone()),
             downloads_dir: dl_dir,
             artwork: HashMap::new(),
@@ -321,9 +529,32 @@ impl OopyloApp {
             lyrics_loading: false,
             lyrics_wrap_cache: None,
             devices_cache: Vec::new(),
+            cache_size_mb: 0.0,
+            cache_size_at: -10.0,
+            log_tail: Vec::new(),
+            log_tail_at: -10.0,
+            focus_centers: Vec::new(),
             home_key: None,
+            home_related: Vec::new(),
+            home_because: Vec::new(),
+            home_related_requested: HashSet::new(),
+            home_seed_nonce: 0,
             pending_query: None,
             last_search: None,
+            search_cat: SearchCat::default(),
+            album_results: Vec::new(),
+            artist_results: Vec::new(),
+            album_page: None,
+            artist_page: None,
+            album_art: HashMap::new(),
+            album_art_requested: HashSet::new(),
+            browse_from: F_SEARCH,
+            list_focus: None,
+            list_focus_map: Vec::new(),
+            home_focus: None,
+            home_focus_len: 0,
+            home_activate: false,
+            settings_tab: 0,
             vol_dragging: false,
             media: MediaIntegration::new(),
             sidebar_open: true,
@@ -337,6 +568,10 @@ impl OopyloApp {
             search_id: None,
             search_focused: false,
             search_suggest_grace: 0,
+            search_loading: false,
+            search_in_flight: 0,
+            search_seq: 0,
+            local_matches: Vec::new(),
             live_search_prev: String::new(),
             live_search_due: None,
             adaptive_accent: None,
@@ -344,26 +579,59 @@ impl OopyloApp {
             automix_fade_in_at: None,
             automix_prefetched_id: None,
             smart_queue_for_id: None,
+            smart_added: HashSet::new(),
+            smart_queue_round: 0,
+            related_cache: None,
+            sibling_target: None,
+            sibling_picks: Vec::new(),
             text_focus: false,
             downloading: HashSet::new(),
             editing_playlist: None,
             lyrics_last_active: 0.0,
             prev_folder: F_SEARCH,
+            back_stack: Vec::new(),
             drag_idx: None,
             drag_pointer_y: None,
             queue_centers: Vec::new(),
             debug_printed: false,
             last_screen: (0.0, 0.0),
+            last_pointer_pos: None,
+            pointer_idle_since: 0.0,
+            player_right_rect: None,
+            seek_preview_secs: 84.0,
+            seek_preview_state: 0,
+            seek_preview_last_t: 0.0,
+            #[cfg(test)]
+            last_player_rect: None,
+            #[cfg(test)]
+            last_play_rect: None,
+            #[cfg(test)]
+            last_sleep_rect: None,
+            #[cfg(test)]
+            last_title_rect: None,
+            #[cfg(test)]
+            last_retry_rect: None,
+            #[cfg(test)]
+            last_fade_rect: None,
+            #[cfg(test)]
+            last_side_rect: None,
         }
     }
 
-    fn save_settings(&self) {
-        self.settings.save(&self.settings_path);
+    fn save_settings(&mut self) {
+        if let Err(e) = self.settings.save(&self.settings_path) {
+            logging::log("settings", &e);
+            self.status = format!("Could not save settings: {e}");
+        }
     }
 
     /// Role-based colors for the current appearance.
     pub(crate) fn palette(&self) -> theme::Palette {
-        theme::palette(&self.settings.appearance, self.os_dark, self.adaptive_accent)
+        theme::palette(
+            &self.settings.appearance,
+            self.os_dark,
+            self.adaptive_accent,
+        )
     }
 
     /// Motion helper honoring the Reduce motion setting.
@@ -376,8 +644,11 @@ impl OopyloApp {
         self.downloads_dir.clone()
     }
 
-    fn save_library(&self) {
-        self.library.save(&self.library_path);
+    fn save_library(&mut self) {
+        if let Err(e) = self.library.save(&self.library_path) {
+            logging::log("library", &e);
+            self.status = format!("Could not save library: {e}");
+        }
     }
 
     fn current_track(&self) -> Option<&TrackItem> {
@@ -388,11 +659,65 @@ impl OopyloApp {
         self.current_track.as_ref().map(|t| t.video_id.clone())
     }
 
+    /// Delete a playlist and remember it (with its index) for Undo.
+    fn delete_playlist(&mut self, pi: usize, now: f64) {
+        if pi < self.library.playlists.len() {
+            let removed = self.library.playlists.remove(pi);
+            self.undo = Some(UndoState {
+                label: format!("Playlist “{}” deleted", removed.name),
+                deleted_playlist: Some((pi, removed)),
+                at: now,
+                ..Default::default()
+            });
+        }
+    }
+
+    /// Restore whatever the undo banner holds (exactly, in place).
+    fn apply_undo(&mut self) {
+        if let Some(u) = self.undo.take() {
+            if let Some((q, pos)) = u.queue {
+                self.library.queue = q;
+                self.queue_pos = pos.filter(|p| *p < self.library.queue.len());
+                self.invalidate_bag();
+            }
+            if let Some(h) = u.history {
+                self.library.history = h;
+            }
+            if let Some(f) = u.favorites {
+                self.library.favorites = f;
+            }
+            if let Some((pi, tracks)) = u.playlist {
+                if let Some(p) = self.library.playlists.get_mut(pi) {
+                    p.tracks = tracks;
+                }
+            }
+            if let Some((pi, playlist)) = u.deleted_playlist {
+                // Restore at the original index; clamp if the library
+                // shrank in the meantime.
+                let at = pi.min(self.library.playlists.len());
+                self.library.playlists.insert(at, playlist);
+                self.folder = F_PLAYLIST_BASE + at;
+            }
+            if let Some(records) = u.downloads {
+                for rec in &records {
+                    self.restore_download_files(rec);
+                }
+                self.library.downloads = records;
+            }
+            self.save_library();
+        }
+    }
+
     fn can_go_next(&self) -> bool {
         if self.current_track.is_none() {
             return false;
         }
         if self.library.shuffle && self.library.queue.len() > 1 {
+            return true;
+        }
+        // Repeat-all wraps to the first track (next_track does), so Next
+        // must stay enabled on the last one.
+        if self.library.repeat_all && !self.library.queue.is_empty() {
             return true;
         }
         match self.queue_pos {
@@ -412,17 +737,80 @@ impl OopyloApp {
         self.submit_search_impl(true);
     }
 
+    /// Open the album page for a browse id (row menu / album cards).
+    fn open_album_page(&mut self, browse_id: &str) {
+        self.browse_from = self.folder;
+        self.folder = F_ALBUM;
+        self.album_page = Some(AlbumPage {
+            browse_id: browse_id.to_string(),
+            title: String::new(),
+            artist: None,
+            year: None,
+            tracks: Vec::new(),
+            loading: true,
+        });
+        let _ = self
+            .provider
+            .cmd
+            .send(Command::OpenAlbum(browse_id.to_string()));
+    }
+
+    /// Open the artist page for an artist id.
+    fn open_artist_page(&mut self, artist_id: &str) {
+        self.browse_from = self.folder;
+        self.folder = F_ARTIST;
+        self.artist_page = Some(ArtistPage {
+            browse_id: artist_id.to_string(),
+            name: String::new(),
+            subscribers: None,
+            top: Vec::new(),
+            albums: Vec::new(),
+            loading: true,
+        });
+        let _ = self
+            .provider
+            .cmd
+            .send(Command::OpenArtist(artist_id.to_string()));
+    }
+
+    /// Everything the Home feed reads, borrowed from the app for one call.
+    fn discovery_input(&self, day_seed: u64) -> crate::discovery::DiscoveryInput<'_> {
+        crate::discovery::DiscoveryInput {
+            favorites: &self.library.favorites,
+            queue: &self.library.queue,
+            playlists: &self.library.playlists,
+            downloads: &self.library.downloads,
+            history: &self.library.history,
+            related: &self.home_related,
+            current_id: self.current_track.as_ref().map(|t| t.video_id.as_str()),
+            seed: day_seed ^ self.home_seed_nonce,
+            variety: self.settings.home.variety,
+            max_cards: self.settings.home.cards_per_shelf as usize,
+        }
+    }
+
+    /// Strongest artists from the local library, for Smart Queue taste
+    /// ranking (the provider has no library access of its own).
+    fn taste_artists(&self) -> Vec<(String, u32)> {
+        self.discovery_input(0).taste().top(12)
+    }
+
     fn submit_search_impl(&mut self, record_history: bool) {
-        if std::env::var_os("OOPLYLO_DEBUG_LAYOUT").is_some() {
+        if std::env::var_os("OOPYLO_DEBUG_LAYOUT").is_some() {
             eprintln!(
                 "DEBUG submit_search query={:?} loading={}",
                 self.query, self.loading
             );
         }
         let q = self.query.trim().to_string();
-        if q.is_empty() || self.loading {
+        if q.is_empty() {
+            self.search_loading = false;
+            self.local_matches.clear();
             return;
         }
+        self.search_seq += 1;
+        let seq = self.search_seq;
+        self.local_matches = self.library.local_matches(&self.query);
         self.live_search_due = None;
         self.live_search_prev = self.query.clone();
         self.folder = F_SEARCH;
@@ -438,12 +826,19 @@ impl OopyloApp {
             }
         }
         self.pending_query = Some(q.clone());
-        self.loading = true;
+        self.search_loading = true;
+        self.search_in_flight += 1;
         self.search_failed_query = Some(q.clone());
-        self.status = format!("Searching for “{q}”...");
-        if self.provider.cmd.send(Command::Search(q)).is_err() {
-            self.loading = false;
-            self.status = "Provider unavailable".to_string();
+        self.status = format!("Searching for “{q}”…");
+        let cmd = match self.search_cat {
+            SearchCat::Songs => Command::Search(q.clone(), seq),
+            SearchCat::Albums => Command::SearchAlbums(q.clone(), seq),
+            SearchCat::Artists => Command::SearchArtists(q.clone(), seq),
+        };
+        if self.provider.cmd.send(cmd).is_err() {
+            self.search_in_flight = self.search_in_flight.saturating_sub(1);
+            self.search_loading = self.search_in_flight > 0;
+            self.status = "Provider unavailable — try again.".to_string();
         }
     }
 
@@ -481,6 +876,16 @@ impl OopyloApp {
         {
             return Some(t);
         }
+        if let Some(page) = &self.album_page {
+            if let Some(t) = page.tracks.iter().find(|t| t.video_id == video_id) {
+                return Some(t.clone());
+            }
+        }
+        if let Some(page) = &self.artist_page {
+            if let Some(t) = page.top.iter().find(|t| t.video_id == video_id) {
+                return Some(t.clone());
+            }
+        }
         self.library
             .downloads
             .iter()
@@ -488,243 +893,54 @@ impl OopyloApp {
             .map(|r| r.track.clone())
     }
 
-    fn drain_events(&mut self, ctx: &mut Context) {
-        while let Ok(ev) = self.provider.events.try_recv() {
-            match ev {
-                Event::SearchDone(tracks) => {
-                    self.loading = false;
-                    self.search_failed_query = None;
-                    // Collapse near-duplicates (same title+artist+duration
-                    // under different video IDs) into one row.
-                    let mut deduped: Vec<TrackItem> = Vec::with_capacity(tracks.len());
-                    for t in tracks {
-                        if !deduped.iter().any(|s| crate::track::same_song(s, &t)) {
-                            deduped.push(t);
-                        }
-                    }
-                    self.status = if deduped.is_empty() {
-                        "No songs found. Try different words.".to_string()
-                    } else {
-                        format!("{} songs", deduped.len())
-                    };
-                    if let Some(q) = self.pending_query.take() {
-                        self.last_search = Some((q, deduped.clone()));
-                    }
-                    self.results = deduped;
-                }
-                Event::Failed(msg) => {
-                    self.loading = false;
-                    self.pending_query = None;
-                    if self.transport.state == Transport::Loading {
-                        self.transport.state = Transport::Idle;
-                    }
-                    self.status = msg;
-                }
-                Event::StreamOpened { video_id, buffer } => {
-                    let is_current = self
-                        .current_track()
-                        .map(|t| t.video_id == video_id)
-                        .unwrap_or(false);
-                    if !is_current {
-                        buffer.abort();
-                        continue;
-                    }
-                    match self.audio.load_buffer(buffer, self.library.volume) {
-                        Ok(()) => self.on_source_ready(),
-                        Err(e) => {
-                            self.begin_stream_fallback(&format!("Streaming failed ({e})"));
-                        }
-                    }
-                }
-                Event::TrackReady { video_id, path } => {
-                    let is_current = self
-                        .current_track()
-                        .map(|t| t.video_id == video_id)
-                        .unwrap_or(false);
-                    if !is_current {
-                        continue;
-                    }
-                    match self.audio.load_file(&path, self.library.volume) {
-                        Ok(()) => self.on_source_ready(),
-                        Err(e) => {
-                            self.loading = false;
-                            self.transport.state = Transport::Idle;
-                            self.failed_track = self.current_track.clone();
-                            self.status = e;
-                        }
-                    }
-                }
-                Event::TrackFailed { video_id, message } => {
-                    let is_current = self
-                        .current_track()
-                        .map(|t| t.video_id == video_id)
-                        .unwrap_or(false);
-                    if is_current {
-                        self.loading = false;
-                        self.transport.state = Transport::Idle;
-                        self.failed_track = self.current_track.clone();
-                        self.status = message;
-                    }
-                }
-                Event::LoadProgress {
-                    video_id,
-                    downloaded,
-                    total,
-                } => {
-                    let is_current = self
-                        .current_track()
-                        .map(|t| t.video_id == video_id)
-                        .unwrap_or(false);
-                    if is_current {
-                        if let Some(title) = self.current_track().map(|t| t.title.clone()) {
-                            self.status = match total {
-                                Some(t) if t > 0 => {
-                                    format!("Downloading {title}... {}%", downloaded * 100 / t)
-                                }
-                                _ => format!("Downloading {title}... {} KB", downloaded / 1024),
-                            };
-                        }
-                    }
-                }
-                Event::Artwork {
-                    video_id,
-                    width,
-                    height,
-                    rgba,
-                } => {
-                    self.art_pending = self.art_pending.saturating_sub(1);
-                    if width > 0 && height > 0 && rgba.len() >= (width * height * 4) as usize {
-                        let id = ctx.add_image(width, height, rgba);
-                        self.artwork.insert(video_id, id);
-                    } else if self.artwork_retried.insert(video_id.clone()) {
-                        // One retry for a transient failure; more would
-                        // re-request every frame on a permanent one.
-                        self.artwork_requested.remove(&video_id);
-                    }
-                }
-                Event::HeroArtwork {
-                    video_id,
-                    width,
-                    height,
-                    rgba,
-                } => {
-                    if width > 0 && height > 0 && rgba.len() >= (width * height * 4) as usize {
-                        if self.current_id().as_deref() == Some(video_id.as_str()) {
-                            self.adaptive_accent = theme::extract_accent_from_rgba(&rgba);
-                        }
-                        let id = ctx.add_image(width, height, rgba);
-                        // Keep exactly one hero image alive.
-                        if let Some((_, old)) = self.hero_art.take() {
-                            ctx.remove_image(old);
-                        }
-                        self.hero_art = Some((video_id, id));
-                    }
-                }
-                Event::RelatedResults {
-                    for_video_id,
-                    tracks,
-                } => {
-                    if self.settings.playback.smart_queue
-                        && self.current_id().as_deref() == Some(for_video_id.as_str())
-                    {
-                        let mut existing: HashSet<String> = self
-                            .library
-                            .queue
-                            .iter()
-                            .map(|t| t.video_id.clone())
-                            .collect();
-                        existing.insert(for_video_id);
-                        let mut added = 0usize;
-                        for t in tracks {
-                            if added >= 5 {
-                                break;
-                            }
-                            if existing.insert(t.video_id.clone()) {
-                                self.library.queue.push(t);
-                                added += 1;
-                            }
-                        }
-                        if added > 0 {
-                            self.invalidate_bag();
-                            self.save_library();
-                            self.pending_toast =
-                                Some(format!("Smart queue: added {added} similar songs"));
-                        }
-                    }
-                }
-                Event::LyricsReady { video_id, data } => {
-                    if self.lyrics_for_id.as_deref() == Some(video_id.as_str()) {
-                        self.lyrics_data = data.map(std::rc::Rc::new);
-                        self.lyrics_loading = false;
-                    }
-                }
-                Event::DownloadDone {
-                    video_id,
-                    file_name,
-                    lyrics_file_name,
-                    size_bytes,
-                } => {
-                    self.downloading.remove(&video_id);
-                    if let Some(track) = self.track_by_id(&video_id) {
-                        let has_lyrics = lyrics_file_name.is_some();
-                        self.library
-                            .upsert_download(crate::library::DownloadRecord {
-                                track: track.clone(),
-                                file_name,
-                                lyrics_file_name,
-                                size_bytes,
-                            });
-                        self.save_library();
-                        self.pending_toast = Some(if has_lyrics {
-                            format!("Downloaded {} (with lyrics)", track.title)
-                        } else {
-                            format!("Downloaded {}", track.title)
-                        });
-                    }
-                }
-                Event::DownloadFailed { video_id, message } => {
-                    self.downloading.remove(&video_id);
-                    self.pending_toast = Some(format!("Download failed: {message}"));
-                }
-            }
-        }
-    }
-
     fn ensure_artwork(&mut self) {
-        // Collect candidate ids only (cheap strings; TrackItems are cloned
-        // solely for the few ids actually requested). Runs every frame.
+        // Every visible entry is a candidate: the provider synthesizes a
+        // thumbnail URL from the video id when the source gave none
+        // (radio/related items used to stay placeholder icons). Ids are
+        // cheap strings; TrackItems are cloned only for the ids actually
+        // requested. Runs every frame.
         let mut ids: Vec<String> = Vec::new();
-        for t in self.results.iter() {
-            if t.artwork.is_some() {
+        let mut add = |list: &[TrackItem]| {
+            for t in list {
                 ids.push(t.video_id.clone());
             }
+        };
+        add(&self.results);
+        add(&self.library.queue);
+        add(&self.library.favorites);
+        add(&self.home_tracks);
+        for (_, tracks) in &self.home_because {
+            add(tracks);
         }
-        for t in self.library.queue.iter() {
-            if t.artwork.is_some() {
-                ids.push(t.video_id.clone());
-            }
+        for (_, tracks) in &self.home_related {
+            add(tracks);
         }
-        for t in self.library.favorites.iter() {
-            if t.artwork.is_some() {
-                ids.push(t.video_id.clone());
-            }
-        }
-        for h in self.library.history.iter() {
-            if h.track.artwork.is_some() {
-                ids.push(h.track.video_id.clone());
-            }
-        }
-        for p in self.library.playlists.iter() {
-            for t in p.tracks.iter() {
-                if t.artwork.is_some() {
-                    ids.push(t.video_id.clone());
-                }
-            }
+        add(&self.local_matches);
+        if let Some((_, tracks)) = &self.related_cache {
+            add(tracks);
         }
         if let Some(cur) = &self.current_track {
-            if cur.artwork.is_some() {
-                ids.push(cur.video_id.clone());
+            add(std::slice::from_ref(cur));
+        }
+        // Album/artist browse pages: their rows use the same artwork map,
+        // and track_by_id resolves their tracks too.
+        if let Some(page) = &self.album_page {
+            add(&page.tracks);
+        }
+        if let Some(page) = &self.artist_page {
+            add(&page.top);
+        }
+        drop(add);
+        for h in &self.library.history {
+            ids.push(h.track.video_id.clone());
+        }
+        for p in &self.library.playlists {
+            for t in &p.tracks {
+                ids.push(t.video_id.clone());
             }
+        }
+        for d in &self.library.downloads {
+            ids.push(d.track.video_id.clone());
         }
         for id in ids {
             if !self.artwork.contains_key(&id) && self.artwork_requested.insert(id.clone()) {
@@ -736,9 +952,7 @@ impl OopyloApp {
         }
         // High-res art for the one big view (Now Playing / lyrics art).
         if let Some(cur) = &self.current_track {
-            if cur.artwork.is_some()
-                && self.hero_requested.as_deref() != Some(cur.video_id.as_str())
-            {
+            if self.hero_requested.as_deref() != Some(cur.video_id.as_str()) {
                 self.hero_requested = Some(cur.video_id.clone());
                 let _ = self.provider.cmd.send(Command::HeroArtwork(cur.clone()));
             }
@@ -755,13 +969,154 @@ impl OopyloApp {
         }
         self.artwork.get(video_id).copied()
     }
+
+    /// Every local or fetched entry that is the same song as `target`
+    /// under a different video id: the candidates for "Other versions".
+    /// Sources: search results, browse pages, home picks, queue, favorites,
+    /// history, playlists, downloads, the current track, and the related
+    /// songs cached for this track.
+    fn sibling_candidates(&self, target: &TrackItem) -> Vec<TrackItem> {
+        let mut all: Vec<&TrackItem> = Vec::new();
+        all.extend(self.results.iter());
+        all.extend(self.home_tracks.iter());
+        if let Some(page) = &self.album_page {
+            all.extend(page.tracks.iter());
+        }
+        if let Some(page) = &self.artist_page {
+            all.extend(page.top.iter());
+        }
+        all.extend(self.library.queue.iter());
+        all.extend(self.library.favorites.iter());
+        all.extend(self.library.history.iter().map(|h| &h.track));
+        for p in &self.library.playlists {
+            all.extend(p.tracks.iter());
+        }
+        all.extend(self.library.downloads.iter().map(|d| &d.track));
+        all.extend(self.current_track.iter());
+        if let Some((for_id, related)) = &self.related_cache {
+            if for_id == &target.video_id {
+                all.extend(related.iter());
+            }
+        }
+        let mut out: Vec<TrackItem> = Vec::new();
+        for t in all {
+            if t.video_id != target.video_id
+                && crate::track::same_song(t, target)
+                && !out.iter().any(|o| o.video_id == t.video_id)
+            {
+                out.push(t.clone());
+            }
+        }
+        out
+    }
+
+    /// The "Other versions" modal: pick which source plays for a track.
+    /// The choice is persisted in the library and pushed to the provider,
+    /// so stream resolution, the cache and downloads use it from then on.
+    fn draw_sibling_picker(&mut self, ctx: &mut Context) {
+        let Some(target) = self.sibling_target.clone() else {
+            return;
+        };
+        let pal = self.palette();
+        let current_override = self.library.override_for(&target.video_id).cloned();
+        let picks = self.sibling_picks.clone();
+        let mut open = true;
+        let mut close = false;
+        let mut chosen: Option<TrackItem> = None;
+        let mut reset = false;
+        rust_glass::widgets::dialog::modal(
+            ctx,
+            Id::new("sibling-picker"),
+            &mut open,
+            560.0,
+            |ui| {
+                ui.heading("Other versions");
+                ui.space(theme::SPACE_4);
+                ui.caption(&format!("{} · {}", target.title, target.artist));
+                if let Some(cur) = &current_override {
+                    ui.space(theme::SPACE_4);
+                    ui.styled_text(
+                        &format!("Now using: {} ({})", cur.title, cur.video_id),
+                        TextStyle::new(theme::TYPE_11),
+                        pal.accent,
+                    );
+                }
+                ui.space(theme::SPACE_8);
+                if picks.is_empty() {
+                    ui.caption(
+                        "No other versions found yet. Play or search this song first, \
+                         then try again.",
+                    );
+                }
+                for p in picks.iter() {
+                    let label = format!("{} · {}", p.title, p.artist);
+                    if ui.button(label.as_str()).clicked() {
+                        chosen = Some(p.clone());
+                    }
+                }
+                ui.space(theme::SPACE_8);
+                ui.horizontal(|ui| {
+                    if current_override.is_some() && ui.button("Reset override").clicked() {
+                        reset = true;
+                    }
+                    if ui.button("Close").clicked() {
+                        close = true;
+                    }
+                });
+            },
+        );
+        if let Some(pick) = chosen {
+            self.library.set_override(&target, pick.clone());
+            self.save_library();
+            let _ = self.provider.cmd.send(Command::SetOverrides(
+                self.library
+                    .overrides
+                    .iter()
+                    .map(|o| (o.from_id.clone(), o.to.video_id.clone()))
+                    .collect(),
+            ));
+            self.pending_toast = Some(format!("Using {} as the source", pick.title));
+            close = true;
+        }
+        if reset {
+            self.library.clear_override(&target.video_id);
+            self.save_library();
+            let _ = self.provider.cmd.send(Command::SetOverrides(
+                self.library
+                    .overrides
+                    .iter()
+                    .map(|o| (o.from_id.clone(), o.to.video_id.clone()))
+                    .collect(),
+            ));
+            self.pending_toast = Some("Sibling override reset".to_string());
+            close = true;
+        }
+        if !open || close {
+            self.sibling_target = None;
+            self.sibling_picks.clear();
+        }
+    }
 }
 
 impl App for OopyloApp {
     fn window_created(&mut self, window: &rust_glass::winit::window::Window) {
         // Follow the OS appearance for the Auto theme.
         self.os_dark = matches!(window.theme(), Some(rust_glass::winit::window::Theme::Dark));
-        if std::env::var_os("OOPLYLO_DEBUG_LAYOUT").is_some() {
+        // Own the chrome: draw the caption ourselves (titlebar.rs) and drop
+        // the native title bar. The resize border stays (winit keeps
+        // WS_SIZEBOX on an undecorated resizable window).
+        #[cfg(windows)]
+        {
+            use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+            if let Ok(handle) = window.window_handle() {
+                if let RawWindowHandle::Win32(h) = handle.as_raw() {
+                    self.hwnd = Some(h.hwnd.get());
+                    window.set_decorations(false);
+                    titlebar::round_corners(h.hwnd.get());
+                }
+            }
+        }
+        if std::env::var_os("OOPYLO_DEBUG_LAYOUT").is_some() {
             let inner = window.inner_size();
             eprintln!(
                 "WINDOW_CREATED inner={}x{} scale={}",
@@ -778,7 +1133,7 @@ impl App for OopyloApp {
         if self.settings.system.remember_window {
             self.settings.window_size = Some((ctx.screen.max.x, ctx.screen.max.y));
         }
-        if self.settings.system.remember_page {
+        if self.settings.system.remember_page && self.folder < F_ALBUM {
             self.settings.last_page = self.folder;
         }
         if let Some(cur) = &self.current_track {
@@ -790,16 +1145,34 @@ impl App for OopyloApp {
     }
 
     fn setup(&mut self, ctx: &mut Context) {
+        // Sibling overrides persisted in the library apply from the start.
+        let _ = self.provider.cmd.send(Command::SetOverrides(
+            self.library
+                .overrides
+                .iter()
+                .map(|o| (o.from_id.clone(), o.to.video_id.clone()))
+                .collect(),
+        ));
         // Theme comes from settings (Auto follows the OS appearance when
         // known). Applied every frame too, so changes are live.
-        theme::apply(ctx, &self.settings.appearance, self.os_dark, self.adaptive_accent);
+        theme::apply(
+            ctx,
+            &self.settings.appearance,
+            self.os_dark,
+            self.adaptive_accent,
+        );
     }
 
     fn update(&mut self, ctx: &mut Context, _: &FrameInfo) {
         self.text_focus = false;
         // Appearance settings apply live (theme, accent, motion,
         // transparency).
-        theme::apply(ctx, &self.settings.appearance, self.os_dark, self.adaptive_accent);
+        theme::apply(
+            ctx,
+            &self.settings.appearance,
+            self.os_dark,
+            self.adaptive_accent,
+        );
         // Audio tuning from settings (cheap atomics read by the fetcher).
         provider::set_cache_cap_bytes(self.settings.storage.cache_cap_mb * 1_000_000);
         // 256 KiB per second of buffer-ahead: the full 1-30 s slider range
@@ -813,6 +1186,8 @@ impl App for OopyloApp {
                 let f = self.settings.last_page;
                 self.folder = if f >= F_PLAYLIST_BASE
                     && f - F_PLAYLIST_BASE >= self.library.playlists.len()
+                    || f == F_ALBUM
+                    || f == F_ARTIST
                 {
                     F_SEARCH
                 } else {
@@ -830,8 +1205,19 @@ impl App for OopyloApp {
         }
         // Lyrics corner controls fade when the mouse is idle.
         if self.folder != self.prev_folder {
+            // Remember where we came from so Esc can step back (capped;
+            // the oldest entry falls off).
+            self.back_stack.push(self.prev_folder);
+            if self.back_stack.len() > 16 {
+                self.back_stack.remove(0);
+            }
             self.prev_folder = self.folder;
             self.lyrics_last_active = ctx.time;
+            // Keyboard list focus belongs to one page only.
+            self.list_focus = None;
+            self.list_focus_map.clear();
+            self.home_focus = None;
+            self.home_activate = false;
             // Immersive lyrics only exist on the Lyrics page.
             if self.folder != F_LYRICS {
                 self.lyrics_immersive = false;
@@ -878,6 +1264,7 @@ impl App for OopyloApp {
         self.handle_device_errors();
         self.monitor_stream();
         self.check_ended(ctx.time);
+        self.watch_stream_stall(ctx.time);
         self.flush_recovery_retry(ctx.time);
         // The immersive queue drawer exists only in immersive lyrics; never
         // let its flag leak into other pages (it also gates queue drags).
@@ -902,6 +1289,13 @@ impl App for OopyloApp {
                     self.healthy_from = None;
                 }
             }
+            // >= 2 s healthy past the load/resume point clears the auto-skip
+            // guard, so an unrelated later failure starts a fresh budget.
+            if let Some(at) = self.skip_reset_at {
+                if self.audio.position() >= at + Duration::from_secs(2) {
+                    self.reset_skip_guard();
+                }
+            }
         }
 
         let screen = ctx.screen;
@@ -909,22 +1303,64 @@ impl App for OopyloApp {
         let (bg_top, bg_bottom) = theme::backdrop(&pal);
         ctx.background()
             .gradient(screen.expand(64.0), 0.0, bg_top, bg_bottom, vec2(0.5, 0.5));
+        // Custom caption bar (Windows); 0 height elsewhere, so the layout
+        // below is unchanged in headless tests and on Linux.
+        let title_h = self.title_bar_height();
+        self.draw_title_bar(ctx, screen);
 
         // `screen` is in points (verified: winit inner_size 1375x900 at
         // scale 1.25 -> screen 1100x720; maximized -> 1536x792.8).
-        // Sidebar is ~20% of the window, floating with 8px margins;
-        // its width springs open/closed and the main column follows.
-        // The player is a centered capsule (~70% wide, 56px tall,
-        // floating 12px above the bottom). No toolbar: page titles are
-        // content headers; only the capsule floats at the bottom.
-        let player_h = 84.0;
-        let player_y = screen.max.y - 14.0 - player_h;
+        // All rectangle math lives in `layout::compute_layout` (pure,
+        // unit-tested); this block only drives the springs that feed it.
+        // The player is a centered floating bar in the content column:
+        // one row, 62pt tall, at most 860pt wide, floating 12pt above
+        // the bottom, with the seek scrub hugging its top edge. It
+        // grows by 28pt while Retry shows so the failure row never
+        // clips (DEC-0016 recovery path). No toolbar: page titles are
+        // content headers; only the player floats at the bottom.
+        let player_h = ctx.animate(
+            Id::new("player-h"),
+            if self.show_retry() { 90.0 } else { 62.0 },
+            Tuning::SMOOTH,
+        );
         // Immersive lyrics (F on the Lyrics page): sidebar and player slide
         // away on springs, leaving only the words.
         let immersive = self.lyrics_immersive && self.folder == F_LYRICS;
+        // Pointer-idle tracking drives the player's auto-hide and idle
+        // fade (Settings > Appearance). Any pointer movement resets the
+        // idle clock; the bar also reveals whenever the pointer is near
+        // the bottom edge.
+        let pointer_now = ctx.input.pointer;
+        let pointer_moved = match (self.last_pointer_pos, pointer_now) {
+            (Some((lx, ly)), Some(p)) => (lx - p.x).abs() > 0.5 || (ly - p.y).abs() > 0.5,
+            (None, Some(_)) => true,
+            _ => false,
+        };
+        if pointer_moved {
+            self.pointer_idle_since = ctx.time;
+        }
+        if let Some(p) = pointer_now {
+            self.last_pointer_pos = Some((p.x, p.y));
+        }
+        let pointer_idle = ctx.time - self.pointer_idle_since;
+        let near_bottom = pointer_now
+            .map(|p| p.y > screen.max.y - 72.0)
+            .unwrap_or(false);
+        let auto_hidden = self.settings.appearance.auto_hide_player
+            && !immersive
+            && !near_bottom
+            && pointer_idle > 1.5;
+        if self.settings.appearance.auto_hide_player
+            && !near_bottom
+            && pointer_idle > 1.0
+            && pointer_idle <= 1.5
+        {
+            // Wake at the threshold so the tuck starts on time.
+            ctx.request_repaint_after(Duration::from_millis(300));
+        }
         let player_t = ctx.animate(
             Id::new("player-vis"),
-            if immersive { 0.0 } else { 1.0 },
+            if immersive || auto_hidden { 0.0 } else { 1.0 },
             Tuning::new(0.45, 0.78),
         );
         let rail_w = RAIL_W;
@@ -951,82 +1387,34 @@ impl App for OopyloApp {
             Tuning::SMOOTH
         };
         let sidebar_w = ctx.animate(Id::new("sidebar-width"), sidebar_target, sidebar_tuning);
-        // Compact rail settled: the horizontal capsule hands over to the
-        // vertical player inside the rail (see sidebar.rs). The capsule
-        // visibility rides the rail's openness so the two crossfade as the
-        // sidebar morphs, and the content bottom inset follows.
-        let rail_settled = self.sidebar_open
-            && !immersive
-            && sidebar_target > 0.0
-            && sidebar_target <= rail_w + 2.0;
-        self.compact_player = rail_settled;
-        let rail_openness = ((sidebar_w - rail_w) / 88.0).clamp(0.0, 1.0);
-        let capsule_t = player_t * if rail_settled { rail_openness } else { 1.0 };
-        // The sidebar runs to the bottom of the window (8pt margins all
-        // around, never touching the edge). The player lives to its right.
-        let side = rect(8.0, 8.0, sidebar_w, (screen.max.y - 16.0).max(8.0));
-        let main_x = if sidebar_w > 2.0 {
-            side.max.x + 8.0
-        } else {
-            8.0
-        };
-        let main_w = screen.max.x - main_x - 8.0;
-        // Content spans the full window height and scrolls underneath
-        // the floating capsule; the bottom inset reserves room at the
-        // extremes so first/last rows clear the capsule. In immersive mode
-        // the inset follows the player out.
-        let content = rect(main_x, 0.0, main_w, screen.max.y);
-        let top = 8.0;
-        let full_bottom = screen.max.y - player_y + 10.0;
-        let bottom = 10.0 + (full_bottom - 10.0) * capsule_t;
-        // The player fills the content column to the right of the sidebar
-        // and slides down/out as immersive mode engages. When the sidebar
-        // settles into the rail, the capsule instead morphs (same spring
-        // as the sidebar width, so the two moves are one gesture) into the
-        // vertical player's zone at the rail's bottom: its contents fade
-        // out mid-flight and the rail player takes over on arrival.
-        let home_rect = rect(
-            main_x,
-            player_y + (1.0 - player_t) * (player_h + 24.0),
-            main_w,
+        // All rects come from the pure layout module (see layout.rs):
+        // sidebar/title/player springs are the only state it needs.
+        let layout = layout::compute_layout(layout::LayoutInput {
+            screen,
+            title_h,
+            sidebar_w,
+            sidebar_target,
+            rail_w,
+            rail_player_h: crate::sidebar::RAIL_PLAYER_H,
             player_h,
-        );
-        let morph_t = if rail_settled {
-            (1.0 - rail_openness).clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
-        let morph_e = morph_t * morph_t * (3.0 - 2.0 * morph_t);
-        let bar_fade = if rail_settled {
-            let f = ((morph_e - 0.10) / 0.45).clamp(0.0, 1.0);
-            1.0 - f * f * (3.0 - 2.0 * f)
-        } else {
-            1.0
-        };
-        let player_rect = if morph_e > 0.0 {
-            // Rail player zone: panel content box (14pt panel padding
-            // inside the 8pt window margin) at the settled rail width.
-            let zone_w = rail_w - 28.0;
-            let zone_bottom = screen.max.y - 8.0 - 14.0;
-            let rail_rect = Rect {
-                min: vec2(8.0 + 14.0, zone_bottom - crate::sidebar::RAIL_PLAYER_H),
-                max: vec2(8.0 + 14.0 + zone_w, zone_bottom),
-            };
-            let lerp = |a: f32, b: f32| a + (b - a) * morph_e;
-            Rect {
-                min: vec2(
-                    lerp(home_rect.min.x, rail_rect.min.x),
-                    lerp(home_rect.min.y, rail_rect.min.y),
-                ),
-                max: vec2(
-                    lerp(home_rect.max.x, rail_rect.max.x),
-                    lerp(home_rect.max.y, rail_rect.max.y),
-                ),
-            }
-        } else {
-            home_rect
-        };
-        if std::env::var_os("OOPLYLO_DEBUG_LAYOUT").is_some()
+            player_t,
+        });
+        let layout::LayoutRects {
+            side,
+            main_x,
+            main_w,
+            content,
+            top,
+            bottom,
+            player_rect,
+            capsule_t,
+            rail_settled,
+            morph_e,
+            bar_fade,
+            ..
+        } = layout;
+        self.compact_player = rail_settled;
+        if std::env::var_os("OOPYLO_DEBUG_LAYOUT").is_some()
             && (screen.max.x, screen.max.y) != self.last_screen
         {
             self.last_screen = (screen.max.x, screen.max.y);
@@ -1035,7 +1423,7 @@ impl App for OopyloApp {
                 screen.max.x, screen.max.y, ctx.pixels_per_point
             );
         }
-        if !self.debug_printed && std::env::var_os("OOPLYLO_DEBUG_LAYOUT").is_some() {
+        if !self.debug_printed && std::env::var_os("OOPYLO_DEBUG_LAYOUT").is_some() {
             self.debug_printed = true;
             eprintln!(
                 "LAYOUT screen min=({},{}) max=({},{}) ppp={} side=({},{})-({},{}) player=({},{})-({},{}) content=({},{})-({},{})",
@@ -1076,7 +1464,12 @@ impl App for OopyloApp {
                     // first so nothing bright shows through, full-strength
                     // dimming last.
                     let bleed = screen.expand(96.0);
-                    let blur = self.settings.lyrics.backdrop_blur;
+                    let blur = if self.settings.appearance.style == crate::settings::UiStyle::Calm {
+                        // Calm: no blur effect, just the dimmed art.
+                        0.0
+                    } else {
+                        self.settings.lyrics.backdrop_blur
+                    };
                     p.fill(bleed, Corner::Radius(0.0), Color::BLACK);
                     p.image(
                         bleed,
@@ -1085,7 +1478,9 @@ impl App for OopyloApp {
                         rect(0.0, 0.0, 1.0, 1.0),
                         Color::WHITE,
                     );
-                    p.blur(bleed, Corner::Radius(0.0), blur);
+                    if blur > 0.5 {
+                        p.blur(bleed, Corner::Radius(0.0), blur);
+                    }
                     p.fill(bleed, Corner::Radius(0.0), Color::BLACK.alpha(0.62));
                     // Top/bottom scrims across the WHOLE window (they used
                     // to be painted inside the page rect, which left a
@@ -1243,28 +1638,37 @@ impl App for OopyloApp {
         let mut delete_playlist_flag = false;
         let mut play_playlist_flag = false;
         let mut shuffle_playlist_flag = false;
+        let mut album_play_first = false;
+        let mut album_open_flag: Option<String> = None;
+        let mut artist_open_flag: Option<String> = None;
         let mut download_all_flag = false;
         let mut remove_all_downloads_flag = false;
+        let mut export_playlist_flag: Option<usize> = None;
+        let mut local_outcome: Option<crate::views::ViewOutcome> = None;
         // (No toolbar: page titles are content headers, page actions
         // are in the header/corner, search lives in the sidebar.)
         // Search suggestions: recent searches under the focused field,
         // filtered by the current query. Clicking one runs it.
-        // Debounced live search: when the user types in the search field,
-        // automatically run a search after 400 ms without polluting history.
+        // Debounced live search: triggers 220 ms after typing stops,
+        // decoupled from audio track loading so buffering never blocks search.
         if self.query != self.live_search_prev {
             self.live_search_prev = self.query.clone();
+            // Instant local feedback on every keystroke (cheap local scan),
+            // before the debounced remote request fires.
+            self.local_matches = self.library.local_matches(&self.query);
             if self.search_focused && self.query.trim().len() >= 2 {
-                self.live_search_due = Some(ctx.time + 0.40);
+                self.live_search_due = Some(ctx.time + 0.22);
+                self.folder = F_SEARCH;
             } else {
                 self.live_search_due = None;
             }
         }
         if let Some(due) = self.live_search_due {
-            if ctx.time >= due && !self.loading {
+            if ctx.time >= due {
                 self.live_search_due = None;
                 self.submit_search_impl(false);
             } else {
-                ctx.request_repaint_after(Duration::from_millis(80));
+                ctx.request_repaint_after(Duration::from_millis(50));
             }
         }
         // Smart Queue: fetch related songs when nearing the end of the queue.
@@ -1274,10 +1678,16 @@ impl App for OopyloApp {
                     .queue_pos
                     .map(|p| self.library.queue.len().saturating_sub(p + 1))
                     .unwrap_or(self.library.queue.len());
-                if remaining <= 1 && self.smart_queue_for_id.as_deref() != Some(cur.video_id.as_str())
+                // Refill early and big: the related batch can supply a full
+                // 20-song tail, so the queue does not run dry mid-song.
+                if remaining <= 5
+                    && self.smart_queue_for_id.as_deref() != Some(cur.video_id.as_str())
                 {
                     self.smart_queue_for_id = Some(cur.video_id.clone());
-                    let _ = self.provider.cmd.send(Command::Related(cur));
+                    let round = self.smart_queue_round;
+                    self.smart_queue_round = self.smart_queue_round.wrapping_add(1);
+                    let taste = self.taste_artists();
+                    let _ = self.provider.cmd.send(Command::Related(cur, round, taste));
                 }
             }
         }
@@ -1298,9 +1708,14 @@ impl App for OopyloApp {
                 }
             }
         }
-        // Automix: cosine/sine equal-power fade-out before track end, prefetch
-        // the next track URL ahead of time, and hold `pending_fade_in` across
-        // Loading/Buffering so the fade-in actually runs once Playing resumes.
+        // Advance any active dual-deck crossfade.
+        if self.audio.tick_crossfade() {
+            ctx.request_repaint_after(Duration::from_millis(33));
+        }
+        // Automix: true dual-deck equal-power crossfade before track end,
+        // prefetch the next track URL ahead of time, and hold
+        // `pending_fade_in` across Loading/Buffering so the fade-in runs once
+        // Playing resumes.
         if !self.settings.playback.automix {
             if self.automix_fade_in_at.take().is_some() || self.automix_pending_fade_in {
                 self.automix_pending_fade_in = false;
@@ -1363,15 +1778,16 @@ impl App for OopyloApp {
                                         }
                                     }
                                 }
-                                if rem <= 0.35 && rem > -1.0 && !self.library.repeat {
+                                if rem <= fade_len
+                                    && rem > -1.0
+                                    && !self.library.repeat
+                                    && self.can_go_next()
+                                {
                                     self.automix_pending_fade_in = true;
                                     self.automix_fade_in_at = None;
-                                    self.audio.set_volume(0.0);
+                                    self.audio
+                                        .begin_crossfade(Duration::from_secs_f32(fade_len));
                                     self.next_track(false);
-                                } else if rem <= fade_len && rem > 0.35 {
-                                    let u = ((rem - 0.35) / (fade_len - 0.35)).clamp(0.0, 1.0);
-                                    let k = (u * std::f32::consts::FRAC_PI_2).sin();
-                                    self.audio.set_volume(self.library.volume * k);
                                 }
                             }
                         }
@@ -1396,7 +1812,8 @@ impl App for OopyloApp {
             self.search_suggest_grace -= 1;
         }
         let mut suggestion_clicked: Option<String> = None;
-        let show_suggest = (self.search_focused || self.search_suggest_grace > 0) && !self.loading;
+        let show_suggest =
+            (self.search_focused || self.search_suggest_grace > 0) && !self.search_loading;
         if show_suggest {
             if let (Some(srect), Some(sid)) = (self.search_rect, self.search_id) {
                 let sugg = self.library.search_suggestions(&self.query, 6);
@@ -1458,47 +1875,49 @@ impl App for OopyloApp {
         let mut np_outcome: Option<(usize, RowAction)> = None;
 
         let page_rect = content.shrink2(vec2(14.0, 0.0));
-        // Home picks come from local data only (history, favorites,
-        // playlists, downloads, queue), scored and rotated daily. The
-        // "jump back in" track and the current one are excluded so the
-        // page is not just a history list.
-        let exclude = self
-            .current_track
-            .as_ref()
-            .map(|t| t.video_id.clone())
-            .or_else(|| {
-                self.library
-                    .history
-                    .first()
-                    .map(|h| h.track.video_id.clone())
-            });
+        // Home feed (discovery.rs): taste from everything saved/played,
+        // related-radio expansion of top artists, variants and duplicate
+        // artists collapsed, seeded daily rotation.
         let day_seed = now_secs as u64 / 86_400 + 1;
-        // Home picks are only shown on Home; recompute only when an input
-        // changed (the O(n^2) dedupe ran every frame on every page before).
         if self.folder == F_HOME {
+            // Expand the taste graph first (bounded, once per seed). The
+            // requested set - not the result count - bounds this, so a
+            // failing provider is never re-asked with fresh seeds forever.
+            let seeds_left = HOME_RELATED_SEEDS.saturating_sub(self.home_related.len());
+            if seeds_left > 0 {
+                let seeds = crate::discovery::related_seeds(
+                    &self.discovery_input(day_seed),
+                    &self.home_related_requested,
+                    seeds_left,
+                );
+                for seed in seeds {
+                    self.home_related_requested.insert(seed.video_id.clone());
+                    self.home_related.push((seed.clone(), Vec::new()));
+                    // Round 0: Home batches are requested once per seed.
+                    let taste = self.taste_artists();
+                    let _ = self.provider.cmd.send(Command::Related(seed, 0, taste));
+                }
+            }
+
+            let related_tracks: usize = self.home_related.iter().map(|(_, t)| t.len()).sum();
             let playlist_tracks: usize =
                 self.library.playlists.iter().map(|p| p.tracks.len()).sum();
-            let key = (
+            let key: HomePicksKey = (
                 day_seed,
+                self.home_seed_nonce,
                 self.library.history.len(),
                 self.library.favorites.len(),
                 self.library.queue.len(),
                 playlist_tracks,
                 self.library.downloads.len(),
-                exclude.clone(),
+                related_tracks,
+                self.settings.home.variety.to_bits(),
             );
             if self.home_key.as_ref() != Some(&key) {
                 self.home_key = Some(key);
-                self.home_tracks = library::home_picks(
-                    &self.library.history,
-                    &self.library.favorites,
-                    &self.library.queue,
-                    &self.library.playlists,
-                    &self.library.downloads,
-                    exclude.as_deref(),
-                    day_seed,
-                    30,
-                );
+                let feed = crate::discovery::build_feed(&self.discovery_input(day_seed));
+                self.home_tracks = feed.made_for_you;
+                self.home_because = feed.because;
             }
         }
         let mut outcome: Option<ViewOutcome> = None;
@@ -1506,176 +1925,57 @@ impl App for OopyloApp {
             ui.opacity = page_fade;
             match self.folder {
                 F_HOME => {
-                    let subtitle = if self.home_tracks.is_empty() {
-                        None
-                    } else if self.home_tracks.len() == 1 {
-                        Some("1 pick from your listening".to_string())
-                    } else {
-                        Some(format!(
-                            "{} picks from your listening",
-                            self.home_tracks.len()
-                        ))
-                    };
-                    views::page_header(
-                        ui,
-                        "Home",
-                        subtitle,
-                        self.sidebar_open,
-                        &mut sidebar_toggle,
-                        |_| {},
-                    );
-                    if self.home_tracks.is_empty() {
-                        empty_state(
-                            ui,
-                            "Nothing to recommend yet",
-                            "Search for music or play a song, and this page fills with picks from your listening.",
-                            None,
-                        );
-                    } else {
-                        if let Some(h) = self.library.history.first().cloned() {
-                            let pal = self.palette();
-                            ui.caption("JUMP BACK IN");
-                            ui.space(4.0);
-                            ui.horizontal(|ui| {
-                                match self.artwork.get(&h.track.video_id).copied() {
-                                    Some(id) => {
-                                        ui.image(id, vec2(44.0, 44.0), 8.0);
-                                    }
-                                    None => {
-                                        let resp =
-                                            ui.allocate_response(vec2(44.0, 44.0), Sense::Hover);
-                                        let mut p = ui.painter();
-                                        p.fill(resp.rect, Corner::Radius(8.0), pal.surface_raised);
-                                        p.icon(
-                                            resp.rect.center(),
-                                            18.0,
-                                            Icon::Music,
-                                            pal.text_tertiary,
-                                        );
-                                    }
-                                }
-                                ui.space(10.0);
-                                ui.vertical((ui.available_width() - 90.0).max(120.0), |ui| {
-                                    ui.styled_text(
-                                        &crate::rows::truncate(&h.track.title, 48),
-                                        TextStyle::new(15.0).weight(Weight::Semibold),
-                                        pal.text_primary,
-                                    );
-                                    ui.caption(&h.track.artist);
-                                });
-                                ui.horizontal_right(|ui| {
-                                    if ui.add(Button::new("Play").small().prominent()).clicked() {
-                                        self.play_found_track(h.track.clone());
-                                    }
-                                });
-                            });
-                            ui.space(12.0);
-                        }
-                        ui.caption("MADE FOR YOU");
-                        ui.space(4.0);
-                        outcome = track_list(
-                            ui,
-                            RowKind::Home,
-                            &self.home_tracks,
-                            &self.artwork,
-                            &fav_ids,
-                            current_id_str.as_deref(),
-                            &playlist_names,
-                            "home",
-                            6.0,
-                            bottom,
-                            &mut self.hover_key,
-                            &download_ids,
-                        );
-                    }
+                    self.draw_home(ui, bottom, now_secs, &mut sidebar_toggle);
                 }
                 F_SEARCH => {
-                    let subtitle = if self.loading {
-                        Some("Searching…".to_string())
-                    } else if !self.results.is_empty() {
-                        Some(format!("{} songs", self.results.len()))
-                    } else {
-                        None
-                    };
-                    views::page_header(
+                    self.draw_search_page(
                         ui,
-                        "Search",
-                        subtitle,
-                        self.sidebar_open,
+                        bottom,
+                        screen.width(),
+                        &fav_ids,
+                        &playlist_names,
+                        &download_ids,
+                        current_id_str.as_deref(),
                         &mut sidebar_toggle,
-                        |_| {},
+                        &mut album_open_flag,
+                        &mut artist_open_flag,
+                        &mut outcome,
+                        &mut local_outcome,
                     );
-                    // Narrow window, collapsed sidebar, or compact rail: the
-                    // sidebar field is not reachable, so the page carries
-                    // its own (compact_player covers the dragged-to-rail
-                    // case on a wide window, which the width check misses).
-                    let page_search =
-                        screen.width() <= 820.0 || !self.sidebar_open || self.compact_player;
-                    if page_search {
-                        ui.horizontal(|ui| {
-                            let w = (ui.available_width().min(420.0) - 84.0).max(120.0);
-                            let r = ui.add(TextEdit::new(&mut self.query).hint("Search").width(w));
-                            // Same captures as the sidebar field so recent-
-                            // search suggestions and Ctrl+F/'/' focus work.
-                            self.search_rect = Some(r.rect);
-                            self.search_id = Some(r.id);
-                            self.search_focused = r.focused;
-                            if r.focused {
-                                self.text_focus = true;
-                            }
-                            if ui.button("Search").clicked() {
-                                self.submit_search();
-                            }
-                        });
-                        ui.space(6.0);
-                    }
-                    if self.loading {
-                        ui.horizontal(|ui| {
-                            ui.spinner();
-                            ui.label(&self.status);
-                        });
-                    } else if self.results.is_empty() {
-                        if !self.status.is_empty() {
-                            ui.horizontal(|ui| {
-                                ui.label(&self.status);
-                                if self.search_failed_query.is_some()
-                                    && ui.button("Retry").clicked()
-                                {
-                                    self.submit_search();
-                                }
-                            });
-                        }
-                        empty_state(
-                            ui,
-                            "Find something to listen to",
-                            "Search in the sidebar, then click a song to play it.",
-                            Some("Unofficial YouTube source."),
-                        );
-                    } else {
-                        outcome = track_list(
-                            ui,
-                            RowKind::Search,
-                            &self.results,
-                            &self.artwork,
-                            &fav_ids,
-                            current_id_str.as_deref(),
-                            &playlist_names,
-                            "results",
-                            6.0,
-                            bottom,
-                            &mut self.hover_key,
-                            &download_ids,
-                        );
-                    }
                 }
                 F_QUEUE => {
+                    let start = self.queue_pos.map(|p| p + 1).unwrap_or(0);
+                    let up_next_count = self.library.queue.len().saturating_sub(start);
+                    let rem_secs: u32 = self
+                        .library
+                        .queue
+                        .iter()
+                        .skip(start)
+                        .map(|t| t.duration_secs.unwrap_or(0))
+                        .sum();
+                    let q_subtitle = if up_next_count == 0 {
+                        None
+                    } else if rem_secs > 0 {
+                        Some(format!(
+                            "{up_next_count} up next · {} left",
+                            track::format_time(rem_secs)
+                        ))
+                    } else {
+                        Some(format!("{up_next_count} up next"))
+                    };
+                    let mut shuffle_upcoming_flag = false;
                     views::page_header(
                         ui,
                         "Queue",
-                        None,
+                        q_subtitle,
                         self.sidebar_open,
                         &mut sidebar_toggle,
                         |ui| {
+                            ui.add_enabled(up_next_count > 1, |ui| {
+                                if ui.add(Button::new("Shuffle").small()).clicked() {
+                                    shuffle_upcoming_flag = true;
+                                }
+                            });
                             ui.add_enabled(!self.library.queue.is_empty(), |ui| {
                                 if ui.add(Button::new("Clear queue").small()).clicked() {
                                     clear_queue_flag = true;
@@ -1683,8 +1983,15 @@ impl App for OopyloApp {
                             });
                         },
                     );
+                    if shuffle_upcoming_flag {
+                        let seed = now_secs as u64 ^ (self.library.queue.len() as u64);
+                        if self.library.shuffle_upcoming(start, seed) {
+                            self.invalidate_bag();
+                            self.save_library();
+                            self.pending_toast = Some("Shuffled upcoming queue".to_string());
+                        }
+                    }
                     let cur_clone = self.current_track.clone();
-                    let start = self.queue_pos.map(|p| p + 1).unwrap_or(0);
                     if cur_clone.is_none() && self.library.queue.is_empty() {
                         ui.label("Queue is empty. Add songs from Search.");
                     } else {
@@ -1714,6 +2021,7 @@ impl App for OopyloApp {
                                             0,
                                             &cur.video_id,
                                         ),
+                                        false,
                                     );
                                     if a.is_some() {
                                         now_action = a;
@@ -1730,6 +2038,15 @@ impl App for OopyloApp {
                                 // from the rows' own buttons).
                                 let drag_preview = self.queue_drag_target();
                                 let pal = self.palette();
+                                // Keep the keyboard-focused row in view
+                                // (last frame's centers; then refill).
+                                crate::views::scroll_focused_into_view(
+                                    ui,
+                                    "queue",
+                                    &self.queue_centers,
+                                    self.list_focus,
+                                    bottom,
+                                );
                                 self.queue_centers.clear();
                                 for qi in start..self.library.queue.len() {
                                     let top_y = ui.next_pos().y;
@@ -1765,6 +2082,7 @@ impl App for OopyloApp {
                                         &playlist_names,
                                         &mut self.hover_key,
                                         key,
+                                        self.list_focus == Some(qi),
                                     );
                                     if is_dragged {
                                         ui.opacity = 1.0;
@@ -1794,10 +2112,32 @@ impl App for OopyloApp {
                     self.draw_lyrics(ui, 48.0, bottom);
                 }
                 F_FAVORITES => {
+                    let fq = self.favorites_filter.trim().to_lowercase();
+                    let fav_indices: Vec<usize> = self
+                        .library
+                        .favorites
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, t)| {
+                            fq.is_empty()
+                                || t.title.to_lowercase().contains(&fq)
+                                || t.artist.to_lowercase().contains(&fq)
+                        })
+                        .map(|(i, _)| i)
+                        .collect();
+                    // Keyboard focus addresses visible rows; keep the
+                    // visible -> library index map for activation.
+                    self.list_focus_map = fav_indices.clone();
                     let subtitle = if self.library.favorites.is_empty() {
                         None
-                    } else {
+                    } else if fq.is_empty() {
                         Some(format!("{} songs", self.library.favorites.len()))
+                    } else {
+                        Some(format!(
+                            "{} of {} songs",
+                            fav_indices.len(),
+                            self.library.favorites.len()
+                        ))
                     };
                     views::page_header(
                         ui,
@@ -1805,7 +2145,18 @@ impl App for OopyloApp {
                         subtitle,
                         self.sidebar_open,
                         &mut sidebar_toggle,
-                        |_| {},
+                        |ui| {
+                            if !self.library.favorites.is_empty() {
+                                let r = ui.add(
+                                    TextEdit::new(&mut self.favorites_filter)
+                                        .hint("Filter…")
+                                        .width(150.0),
+                                );
+                                if r.focused {
+                                    self.text_focus = true;
+                                }
+                            }
+                        },
                     );
                     if self.library.favorites.is_empty() {
                         empty_state(
@@ -1814,11 +2165,17 @@ impl App for OopyloApp {
                             "Tap the heart on a song to save it here.",
                             None,
                         );
+                    } else if fav_indices.is_empty() {
+                        empty_state(ui, "No matches", "Try a different filter.", None);
                     } else {
+                        let shown: Vec<TrackItem> = fav_indices
+                            .iter()
+                            .map(|&i| self.library.favorites[i].clone())
+                            .collect();
                         outcome = track_list(
                             ui,
                             RowKind::Favorites,
-                            &self.library.favorites,
+                            &shown,
                             &self.artwork,
                             &fav_ids,
                             current_id_str.as_deref(),
@@ -1828,10 +2185,28 @@ impl App for OopyloApp {
                             bottom,
                             &mut self.hover_key,
                             &download_ids,
-                        );
+                            self.list_focus,
+                        )
+                        .map(|views::ViewOutcome::Row(i, a)| {
+                            views::ViewOutcome::Row(fav_indices[i], a)
+                        });
                     }
                 }
                 F_HISTORY => {
+                    let hq = self.history_filter.trim().to_lowercase();
+                    let hist_indices: Vec<usize> = self
+                        .library
+                        .history
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, h)| {
+                            hq.is_empty()
+                                || h.track.title.to_lowercase().contains(&hq)
+                                || h.track.artist.to_lowercase().contains(&hq)
+                        })
+                        .map(|(i, _)| i)
+                        .collect();
+                    self.list_focus_map = hist_indices.clone();
                     views::page_header(
                         ui,
                         "History",
@@ -1839,6 +2214,16 @@ impl App for OopyloApp {
                         self.sidebar_open,
                         &mut sidebar_toggle,
                         |ui| {
+                            if !self.library.history.is_empty() {
+                                let r = ui.add(
+                                    TextEdit::new(&mut self.history_filter)
+                                        .hint("Filter…")
+                                        .width(140.0),
+                                );
+                                if r.focused {
+                                    self.text_focus = true;
+                                }
+                            }
                             ui.add_enabled(!self.library.history.is_empty(), |ui| {
                                 if ui.add(Button::new("Clear history").small()).clicked() {
                                     clear_history_flag = true;
@@ -1853,10 +2238,16 @@ impl App for OopyloApp {
                             "Songs you play will show up here.",
                             None,
                         );
+                    } else if hist_indices.is_empty() {
+                        empty_state(ui, "No matches", "Try a different filter.", None);
                     } else {
+                        let shown: Vec<library::HistoryEntry> = hist_indices
+                            .iter()
+                            .map(|&i| self.library.history[i].clone())
+                            .collect();
                         outcome = views::history_list(
                             ui,
-                            &self.library.history,
+                            &shown,
                             &self.artwork,
                             &fav_ids,
                             current_id_str.as_deref(),
@@ -1865,7 +2256,12 @@ impl App for OopyloApp {
                             now_secs,
                             &mut self.hover_key,
                             &download_ids,
-                        );
+                            self.list_focus,
+                            &mut self.focus_centers,
+                        )
+                        .map(|views::ViewOutcome::Row(i, a)| {
+                            views::ViewOutcome::Row(hist_indices[i], a)
+                        });
                     }
                 }
                 F_DOWNLOADS => {
@@ -1915,11 +2311,38 @@ impl App for OopyloApp {
                             bottom,
                             &mut self.hover_key,
                             &download_ids,
+                            self.list_focus,
                         );
                     }
                 }
                 F_SETTINGS => {
                     self.draw_settings(ui, bottom);
+                }
+                F_ALBUM => {
+                    outcome = self.draw_album_page(
+                        ui,
+                        bottom,
+                        &fav_ids,
+                        &playlist_names,
+                        &download_ids,
+                        current_id_str.as_deref(),
+                        &mut sidebar_toggle,
+                        &mut album_open_flag,
+                        &mut album_play_first,
+                    );
+                }
+                F_ARTIST => {
+                    outcome = self.draw_artist_page(
+                        ui,
+                        bottom,
+                        &fav_ids,
+                        &playlist_names,
+                        &download_ids,
+                        current_id_str.as_deref(),
+                        &mut sidebar_toggle,
+                        &mut artist_open_flag,
+                        &mut album_open_flag,
+                    );
                 }
                 _ => {
                     let pal = self.palette();
@@ -1938,288 +2361,373 @@ impl App for OopyloApp {
                             ),
                             None => (String::new(), 0, None, 0, false),
                         };
-                    ui.space(10.0);
-                    ui.horizontal(|ui| {
-                        views::draw_sidebar_toggle(
-                            ui,
-                            self.sidebar_open,
-                            &mut sidebar_toggle,
-                            false,
-                        );
-                        ui.horizontal_right(|ui| {
-                            let check_tip = if all_downloaded {
-                                "All downloaded"
-                            } else {
-                                "Download all"
-                            };
-                            let chk = crate::rows::plain_icon_button(
-                                ui,
-                                vec2(28.0, 28.0),
-                                check_tip,
-                                |p, c, hov, held| {
-                                    let col = if all_downloaded {
-                                        pal.accent
-                                    } else if hov || held {
-                                        pal.text_primary
+                    // The whole playlist page (header included) lives in
+                    // one scroll area: the header scrolls away with the
+                    // list instead of pinning the tracks to a small
+                    // remainder. Insets keep rows clear of the floating
+                    // bars at the extremes.
+                    ScrollArea::new()
+                        .id("playlist-page")
+                        .insets(8.0, bottom)
+                        .fade(24.0, 24.0)
+                        .show(ui, |ui| {
+                            ui.space(10.0);
+                            ui.horizontal(|ui| {
+                                views::draw_sidebar_toggle(
+                                    ui,
+                                    self.sidebar_open,
+                                    &mut sidebar_toggle,
+                                    false,
+                                );
+                                ui.horizontal_right(|ui| {
+                                    let check_tip = if all_downloaded {
+                                        "All downloaded"
                                     } else {
-                                        pal.text_secondary
+                                        "Download all"
                                     };
-                                    p.icon(c, 16.0, Icon::Check, col);
-                                },
-                            );
-                            if chk.clicked() {
-                                download_all_flag = true;
-                            }
-                            let ell = crate::rows::plain_icon_button(
-                                ui,
-                                vec2(28.0, 28.0),
-                                "Playlist actions",
-                                |p, c, hov, held| {
-                                    let col = if hov || held {
-                                        pal.text_primary
-                                    } else {
-                                        pal.text_secondary
-                                    };
-                                    p.icon(c, 16.0, Icon::Ellipsis, col);
-                                },
-                            );
-                            let mut menu_chosen: Option<u8> = None;
-                            if ell.clicked() {
-                                let mid = ell.id.with("ctx");
-                                ui.ctx.set(mid, ell.rect.center());
-                                crate::rows::open_menu(ui.ctx, mid);
-                            }
-                            popup(ui.ctx, ell.id.with("ctx"), ell.rect, 220.0, |ui| {
-                                if ui
-                                    .add(MenuItem::new("Download all").icon(Icon::Download))
-                                    .clicked()
-                                {
-                                    menu_chosen = Some(1);
-                                }
-                                if ui
-                                    .add(
-                                        MenuItem::new("Remove all downloads")
-                                            .icon(Icon::Trash)
-                                            .destructive(),
-                                    )
-                                    .clicked()
-                                {
-                                    menu_chosen = Some(2);
-                                }
-                            });
-                            if let Some(choice) = menu_chosen {
-                                ui.ctx.set_popup(ell.id.with("ctx"), false);
-                                if choice == 1 {
-                                    download_all_flag = true;
-                                } else {
-                                    remove_all_downloads_flag = true;
-                                }
-                            }
-                        });
-                    });
-                    ui.space(6.0);
-                    let cover = (screen.width() * 0.28).clamp(120.0, 300.0);
-                    let avail = ui.available_width();
-                    let wide = avail > cover + 280.0;
-                    let metadata = format!(
-                        "{} songs · {}",
-                        track_count,
-                        crate::track::format_time(total_secs)
-                    );
-                    let mut start_edit = false;
-                    let mut finish_edit = false;
-                    let mut draw_info = |ui: &mut Ui| {
-                        ui.caption("PLAYLIST");
-                        ui.space(2.0);
-                        if pi < self.library.playlists.len() {
-                            if self.editing_playlist == Some(self.folder) {
-                                ui.horizontal(|ui| {
-                                    let name_w = (ui.available_width() - 76.0).clamp(140.0, 300.0);
-                                    let r = ui.add(
-                                        TextEdit::new(&mut self.library.playlists[pi].name)
-                                            .hint("Playlist name")
-                                            .width(name_w),
-                                    );
-                                    if r.focused {
-                                        self.text_focus = true;
-                                    }
-                                    let done = crate::rows::soft_pill_button(
+                                    let chk = crate::rows::plain_icon_button(
                                         ui,
-                                        "Done",
-                                        Some(Icon::Check),
-                                        false,
-                                        false,
-                                        false,
-                                        "Done renaming",
+                                        vec2(28.0, 28.0),
+                                        check_tip,
+                                        |p, c, hov, held| {
+                                            let col = if all_downloaded {
+                                                pal.accent
+                                            } else if hov || held {
+                                                pal.text_primary
+                                            } else {
+                                                pal.text_secondary
+                                            };
+                                            p.icon(c, 16.0, Icon::Check, col);
+                                        },
                                     );
-                                    if done.clicked() {
-                                        finish_edit = true;
+                                    if chk.clicked() {
+                                        download_all_flag = true;
                                     }
-                                });
-                            } else {
-                                ui.horizontal(|ui| {
-                                    ui.heading(&playlist_name_now);
-                                    if all_downloaded {
-                                        let sresp =
-                                            ui.allocate_response(vec2(22.0, 22.0), Sense::Hover);
-                                        {
-                                            let mut p = ui.painter();
-                                            p.icon(
-                                                sresp.rect.center(),
-                                                15.0,
-                                                Icon::Star,
-                                                crate::theme::accent(),
-                                            );
-                                        }
-                                        let _ = sresp.on_hover_text(ui, "Downloaded");
-                                    }
-                                    ui.space(4.0);
-                                    let pencil = crate::rows::plain_icon_button(
+                                    let ell = crate::rows::plain_icon_button(
                                         ui,
-                                        vec2(24.0, 24.0),
-                                        "Rename playlist",
+                                        vec2(28.0, 28.0),
+                                        "Playlist actions",
                                         |p, c, hov, held| {
                                             let col = if hov || held {
                                                 pal.text_primary
                                             } else {
                                                 pal.text_secondary
                                             };
-                                            p.icon(c, 14.0, Icon::Pencil, col);
+                                            p.icon(c, 16.0, Icon::Ellipsis, col);
                                         },
                                     );
-                                    if pencil.clicked() {
-                                        start_edit = true;
+                                    let mut menu_chosen: Option<u8> = None;
+                                    if ell.clicked() {
+                                        let mid = ell.id.with("ctx");
+                                        ui.ctx.set(mid, ell.rect.center());
+                                        crate::rows::open_menu(ui.ctx, mid);
+                                    }
+                                    popup(ui.ctx, ell.id.with("ctx"), ell.rect, 220.0, |ui| {
+                                        if ui
+                                            .add(MenuItem::new("Download all").icon(Icon::Download))
+                                            .clicked()
+                                        {
+                                            menu_chosen = Some(1);
+                                        }
+                                        if ui
+                                            .add(
+                                                MenuItem::new("Remove all downloads")
+                                                    .icon(Icon::Trash)
+                                                    .destructive(),
+                                            )
+                                            .clicked()
+                                        {
+                                            menu_chosen = Some(2);
+                                        }
+                                        if ui
+                                            .add(MenuItem::new("Export .m3u8").icon(Icon::Download))
+                                            .clicked()
+                                        {
+                                            menu_chosen = Some(3);
+                                        }
+                                    });
+                                    if let Some(choice) = menu_chosen {
+                                        ui.ctx.set_popup(ell.id.with("ctx"), false);
+                                        if choice == 1 {
+                                            download_all_flag = true;
+                                        } else if choice == 2 {
+                                            remove_all_downloads_flag = true;
+                                        } else if choice == 3 {
+                                            export_playlist_flag = Some(pi);
+                                        }
                                     }
                                 });
-                            }
-                        } else {
-                            ui.heading("Playlist");
-                        }
-                        ui.space(2.0);
-                        ui.caption(&metadata);
-                        ui.space(10.0);
-                        ui.horizontal(|ui| {
-                            let play = crate::rows::soft_pill_button(
-                                ui,
-                                "Play",
-                                Some(Icon::Play),
-                                false,
-                                false,
-                                false,
-                                "Play playlist",
-                            );
-                            if play.clicked() {
-                                play_playlist_flag = true;
-                            }
-                            ui.space(8.0);
-                            let sh = crate::rows::soft_pill_button(
-                                ui,
-                                "Shuffle",
-                                None,
-                                true,
-                                self.library.shuffle,
-                                false,
-                                "Shuffle play playlist",
-                            );
-                            if sh.clicked() {
-                                shuffle_playlist_flag = true;
-                            }
-                            ui.space(8.0);
-                            let del = crate::rows::soft_pill_button(
-                                ui,
-                                "Delete",
-                                Some(Icon::Trash),
-                                false,
-                                false,
-                                true,
-                                "Delete playlist",
-                            );
-                            if del.clicked() {
-                                delete_playlist_flag = true;
-                            }
-                        });
-                    };
-                    if wide {
-                        ui.horizontal(|ui| {
-                            match first_art {
-                                Some(id) => {
-                                    ui.image(id, vec2(cover, cover), 16.0);
-                                }
-                                None => {
-                                    let resp =
-                                        ui.allocate_response(vec2(cover, cover), Sense::Hover);
-                                    let r = resp.rect;
-                                    let mut p = ui.painter();
-                                    p.fill(r, Corner::Radius(16.0), pal.surface_raised);
-                                    p.icon(r.center(), cover * 0.3, Icon::Music, pal.text_tertiary);
-                                }
-                            }
-                            ui.space(18.0);
-                            ui.vertical((avail - cover - 26.0).max(180.0), |ui| {
-                                draw_info(ui);
                             });
+                            ui.space(6.0);
+                            // Page width, not window width: the cover belongs to
+                            // the content column beside the sidebar.
+                            let avail = ui.available_width();
+                            let cover = (avail * 0.28).clamp(120.0, 300.0);
+                            let wide = avail > cover + 280.0;
+                            let metadata = format!(
+                                "{} songs · {}",
+                                track_count,
+                                crate::track::format_time(total_secs)
+                            );
+                            let mut start_edit = false;
+                            let mut finish_edit = false;
+                            let mut draw_info = |ui: &mut Ui| {
+                                ui.caption("PLAYLIST");
+                                ui.space(2.0);
+                                if pi < self.library.playlists.len() {
+                                    if self.editing_playlist == Some(self.folder) {
+                                        ui.horizontal(|ui| {
+                                            let name_w =
+                                                (ui.available_width() - 76.0).clamp(140.0, 300.0);
+                                            let r = ui.add(
+                                                TextEdit::new(&mut self.library.playlists[pi].name)
+                                                    .hint("Playlist name")
+                                                    .width(name_w),
+                                            );
+                                            if r.focused {
+                                                self.text_focus = true;
+                                            }
+                                            let done = crate::rows::soft_pill_button(
+                                                ui,
+                                                "Done",
+                                                Some(Icon::Check),
+                                                false,
+                                                false,
+                                                false,
+                                                "Done renaming",
+                                            );
+                                            if done.clicked() {
+                                                finish_edit = true;
+                                            }
+                                        });
+                                    } else {
+                                        ui.horizontal(|ui| {
+                                            ui.heading(&playlist_name_now);
+                                            if all_downloaded {
+                                                let sresp = ui.allocate_response(
+                                                    vec2(22.0, 22.0),
+                                                    Sense::Hover,
+                                                );
+                                                {
+                                                    let mut p = ui.painter();
+                                                    p.icon(
+                                                        sresp.rect.center(),
+                                                        15.0,
+                                                        Icon::Star,
+                                                        crate::theme::accent(),
+                                                    );
+                                                }
+                                                let _ = sresp.on_hover_text(ui, "Downloaded");
+                                            }
+                                            ui.space(4.0);
+                                            let pencil = crate::rows::plain_icon_button(
+                                                ui,
+                                                vec2(24.0, 24.0),
+                                                "Rename playlist",
+                                                |p, c, hov, held| {
+                                                    let col = if hov || held {
+                                                        pal.text_primary
+                                                    } else {
+                                                        pal.text_secondary
+                                                    };
+                                                    p.icon(c, 14.0, Icon::Pencil, col);
+                                                },
+                                            );
+                                            if pencil.clicked() {
+                                                start_edit = true;
+                                            }
+                                        });
+                                    }
+                                } else {
+                                    ui.heading("Playlist");
+                                }
+                                ui.space(2.0);
+                                ui.caption(&metadata);
+                                ui.space(10.0);
+                                ui.horizontal(|ui| {
+                                    let play = crate::rows::soft_pill_button(
+                                        ui,
+                                        "Play",
+                                        Some(Icon::Play),
+                                        false,
+                                        false,
+                                        false,
+                                        "Play playlist",
+                                    );
+                                    if play.clicked() {
+                                        play_playlist_flag = true;
+                                    }
+                                    ui.space(8.0);
+                                    let sh = crate::rows::soft_pill_button(
+                                        ui,
+                                        "Shuffle",
+                                        None,
+                                        true,
+                                        self.library.shuffle,
+                                        false,
+                                        "Shuffle play playlist",
+                                    );
+                                    if sh.clicked() {
+                                        shuffle_playlist_flag = true;
+                                    }
+                                    ui.space(8.0);
+                                    let del = crate::rows::soft_pill_button(
+                                        ui,
+                                        "Delete",
+                                        Some(Icon::Trash),
+                                        false,
+                                        false,
+                                        true,
+                                        "Delete playlist",
+                                    );
+                                    if del.clicked() {
+                                        delete_playlist_flag = true;
+                                    }
+                                });
+                            };
+                            if wide {
+                                ui.horizontal(|ui| {
+                                    match first_art {
+                                        Some(id) => {
+                                            ui.image(id, vec2(cover, cover), 16.0);
+                                        }
+                                        None => {
+                                            let resp = ui.allocate_response(
+                                                vec2(cover, cover),
+                                                Sense::Hover,
+                                            );
+                                            let r = resp.rect;
+                                            let mut p = ui.painter();
+                                            p.fill(r, Corner::Radius(16.0), pal.surface_raised);
+                                            p.icon(
+                                                r.center(),
+                                                cover * 0.3,
+                                                Icon::Music,
+                                                pal.text_tertiary,
+                                            );
+                                        }
+                                    }
+                                    ui.space(18.0);
+                                    ui.vertical((avail - cover - 26.0).max(180.0), |ui| {
+                                        draw_info(ui);
+                                    });
+                                });
+                            } else {
+                                match first_art {
+                                    Some(id) => {
+                                        ui.image(id, vec2(cover, cover), 16.0);
+                                    }
+                                    None => {
+                                        let resp =
+                                            ui.allocate_response(vec2(cover, cover), Sense::Hover);
+                                        let r = resp.rect;
+                                        let mut p = ui.painter();
+                                        p.fill(r, Corner::Radius(16.0), pal.surface_raised);
+                                        p.icon(
+                                            r.center(),
+                                            cover * 0.3,
+                                            Icon::Music,
+                                            pal.text_tertiary,
+                                        );
+                                    }
+                                }
+                                ui.space(12.0);
+                                draw_info(ui);
+                            }
+                            if start_edit {
+                                self.editing_playlist = Some(self.folder);
+                            }
+                            if finish_edit {
+                                self.editing_playlist = None;
+                            }
+                            ui.space(16.0);
+                            // Rows drawn directly inside the page scroll (no
+                            // nested scroll area); the playlist list needs no
+                            // drag-reorder, only the shared row UI.
+                            if self
+                                .library
+                                .playlists
+                                .get(pi)
+                                .map(|p| !p.tracks.is_empty())
+                                .unwrap_or(false)
+                            {
+                                let focus = self.list_focus;
+                                if let Some(fi) = focus {
+                                    // Exact focus scroll: the rows' content-space
+                                    // top is the current cursor plus the scroll
+                                    // offset already applied.
+                                    let row_h = crate::theme::metrics().row_h;
+                                    let off = rust_glass::widgets::scroll::scroll_offset(
+                                        ui,
+                                        "playlist-page",
+                                    );
+                                    let rows_top = ui.next_pos().y + off.y;
+                                    let view_h = (ui.available_height() - bottom).max(row_h);
+                                    let top = rows_top + fi as f32 * row_h;
+                                    let y = if top < off.y {
+                                        top
+                                    } else if top + row_h > off.y + view_h {
+                                        top + row_h - view_h
+                                    } else {
+                                        off.y
+                                    };
+                                    if y != off.y {
+                                        rust_glass::widgets::scroll::set_scroll_offset(
+                                            ui,
+                                            "playlist-page",
+                                            vec2(off.x, y),
+                                        );
+                                    }
+                                }
+                                let n = self.library.playlists[pi].tracks.len();
+                                for i in 0..n {
+                                    let t = self.library.playlists[pi].tracks[i].clone();
+                                    let art = self.artwork.get(&t.video_id).copied();
+                                    let favored = fav_ids.contains(&t.video_id);
+                                    let current =
+                                        current_id_str.as_deref() == Some(t.video_id.as_str());
+                                    if let Some(a) = crate::rows::track_row(
+                                        ui,
+                                        &t,
+                                        art,
+                                        Some(i + 1),
+                                        current,
+                                        favored,
+                                        download_ids.contains(&t.video_id),
+                                        RowKind::Playlist,
+                                        &playlist_names,
+                                        &mut self.hover_key,
+                                        views::row_key(RowKind::Playlist, i, &t.video_id),
+                                        focus == Some(i),
+                                    ) {
+                                        outcome = Some(ViewOutcome::Row(i, a));
+                                    }
+                                }
+                            } else {
+                                empty_state(
+                                    ui,
+                                    "No songs in this playlist",
+                                    "Add songs with the … menu on any song.",
+                                    None,
+                                );
+                            }
                         });
-                    } else {
-                        match first_art {
-                            Some(id) => {
-                                ui.image(id, vec2(cover, cover), 16.0);
-                            }
-                            None => {
-                                let resp = ui.allocate_response(vec2(cover, cover), Sense::Hover);
-                                let r = resp.rect;
-                                let mut p = ui.painter();
-                                p.fill(r, Corner::Radius(16.0), pal.surface_raised);
-                                p.icon(r.center(), cover * 0.3, Icon::Music, pal.text_tertiary);
-                            }
-                        }
-                        ui.space(12.0);
-                        draw_info(ui);
-                    }
-                    if start_edit {
-                        self.editing_playlist = Some(self.folder);
-                    }
-                    if finish_edit {
-                        self.editing_playlist = None;
-                    }
-                    ui.space(16.0);
-                    match self.library.playlists.get(pi) {
-                        Some(p) if !p.tracks.is_empty() => {
-                            outcome = track_list(
-                                ui,
-                                RowKind::Playlist,
-                                &p.tracks,
-                                &self.artwork,
-                                &fav_ids,
-                                current_id_str.as_deref(),
-                                &playlist_names,
-                                "playlist",
-                                6.0,
-                                bottom,
-                                &mut self.hover_key,
-                                &download_ids,
-                            );
-                        }
-                        _ => {
-                            empty_state(
-                                ui,
-                                "No songs in this playlist",
-                                "Add songs with the … menu on any song.",
-                                None,
-                            );
-                        }
-                    }
                 }
             }
             if let Some(label) = &undo_label {
+                // Floats over the list, so it carries its own surface;
+                // on narrow pages it shrinks instead of running off-page.
+                let pal = self.palette();
+                let x = (page_rect.max.x - 396.0).max(page_rect.min.x + 12.0);
+                let w = 380.0_f32.min(page_rect.max.x - 12.0 - x);
                 ui.in_rect(
                     "undo-bar",
-                    rect(
-                        page_rect.max.x - 396.0,
-                        page_rect.max.y - bottom - 52.0,
-                        380.0,
-                        40.0,
-                    ),
+                    rect(x, page_rect.max.y - bottom - 52.0, w, 40.0),
                     |ui| {
+                        let r = ui.max_rect;
+                        let mut p = ui.painter();
+                        p.fill(r, Corner::Radius(10.0), pal.surface_raised);
+                        p.stroke(r, Corner::Radius(10.0), 1.0, pal.separator);
                         ui.horizontal(|ui| {
                             ui.label(label);
                             if ui.button("Undo").clicked() {
@@ -2291,9 +2799,7 @@ impl App for OopyloApp {
         }
         if delete_playlist_flag && self.folder >= F_PLAYLIST_BASE {
             let pi = self.folder - F_PLAYLIST_BASE;
-            if pi < self.library.playlists.len() {
-                self.library.playlists.remove(pi);
-            }
+            self.delete_playlist(pi, ctx.time);
             self.folder = F_SEARCH;
             self.save_library();
         }
@@ -2310,28 +2816,57 @@ impl App for OopyloApp {
         if remove_all_downloads_flag {
             self.remove_all_downloads();
         }
+        if let Some(pi3) = export_playlist_flag {
+            if let Some(p) = self.library.playlists.get(pi3) {
+                let text = p.to_m3u8();
+                let safe: String = p
+                    .name
+                    .chars()
+                    .filter(|c| c.is_alphanumeric() || *c == '-' || *c == '_')
+                    .collect();
+                let path = self.downloads_dir().join(format!("{safe}.m3u8"));
+                if std::fs::write(&path, text).is_ok() {
+                    self.pending_toast = Some(format!("Exported {}", path.display()));
+                } else {
+                    self.pending_toast = Some("Export failed".to_string());
+                }
+            }
+        }
         if (play_playlist_flag || shuffle_playlist_flag) && self.folder >= F_PLAYLIST_BASE {
             let pi = self.folder - F_PLAYLIST_BASE;
-            let tracks = self
+            let len = self
                 .library
                 .playlists
                 .get(pi)
-                .map(|p| p.tracks.clone())
-                .unwrap_or_default();
-            if !tracks.is_empty() {
-                if shuffle_playlist_flag {
-                    self.library.shuffle = true;
-                    self.save_library();
+                .map(|p| p.tracks.len())
+                .unwrap_or(0);
+            if len > 0 {
+                // Both pills queue the whole playlist; shuffle picks a
+                // random starting song and turns shuffle on.
+                let start = if shuffle_playlist_flag {
                     let seed = std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
                         .map(|d| d.as_nanos() as usize)
                         .unwrap_or(0);
-                    let picked = tracks[seed % tracks.len()].clone();
-                    self.play_found_track(picked);
+                    seed % len
                 } else {
-                    self.play_found_track(tracks[0].clone());
+                    0
+                };
+                self.play_playlist(pi, start, shuffle_playlist_flag);
+            }
+        }
+        if album_play_first {
+            if let Some(page) = self.album_page.as_ref() {
+                if let Some(t) = page.tracks.first() {
+                    self.play_found_track(t.clone());
                 }
             }
+        }
+        if let Some(id) = album_open_flag {
+            self.open_album_page(&id);
+        }
+        if let Some(id) = artist_open_flag {
+            self.open_artist_page(&id);
         }
         if let Some(before) = &playlist_name_before {
             let pi = self.folder - F_PLAYLIST_BASE;
@@ -2346,31 +2881,7 @@ impl App for OopyloApp {
             }
         }
         if undo_clicked {
-            if let Some(u) = self.undo.take() {
-                if let Some((q, pos)) = u.queue {
-                    self.library.queue = q;
-                    self.queue_pos = pos.filter(|p| *p < self.library.queue.len());
-                    self.invalidate_bag();
-                }
-                if let Some(h) = u.history {
-                    self.library.history = h;
-                }
-                if let Some(f) = u.favorites {
-                    self.library.favorites = f;
-                }
-                if let Some((pi, tracks)) = u.playlist {
-                    if let Some(p) = self.library.playlists.get_mut(pi) {
-                        p.tracks = tracks;
-                    }
-                }
-                if let Some(records) = u.downloads {
-                    for rec in &records {
-                        self.restore_download_files(rec);
-                    }
-                    self.library.downloads = records;
-                }
-                self.save_library();
-            }
+            self.apply_undo();
         } else if undo_dismissed {
             if let Some(u) = self.undo.take() {
                 if let Some(records) = &u.downloads {
@@ -2389,9 +2900,14 @@ impl App for OopyloApp {
                 F_FAVORITES => RowKind::Favorites,
                 F_HISTORY => RowKind::History,
                 F_DOWNLOADS => RowKind::Downloads,
+                F_ALBUM => RowKind::Album,
+                F_ARTIST => RowKind::ArtistTop,
                 _ => RowKind::Playlist,
             };
             self.apply_row_action(kind, idx, action);
+        }
+        if let Some(crate::views::ViewOutcome::Row(idx, action)) = local_outcome {
+            self.apply_row_action(RowKind::Local, idx, action);
         }
 
         if let Some((idx, a)) = np_outcome {
@@ -2418,12 +2934,22 @@ impl App for OopyloApp {
             let (_, bg_bottom) = theme::backdrop(&pal);
             let layer = ctx.layer(Id::new("content-fade"), Order::Content);
             let mut p = ctx.painter(layer, Rect::EVERYTHING);
-            let r = rect(0.0, screen.max.y - fade_h, screen.max.x, fade_h);
+            // Scoped to the content column: a full-width fade also smears
+            // over the sidebar and dims its pinned Settings row.
+            let r = rect(main_x, screen.max.y - fade_h, main_w, fade_h);
+            #[cfg(test)]
+            {
+                self.last_fade_rect = Some(r);
+                self.last_side_rect = Some(side);
+            }
+            // Opaque at the bottom edge: text scrolling into the strip
+            // under the floating player must be fully masked, not just
+            // dimmed (rows still slide under the bar by design).
             p.gradient(
                 r,
                 Corner::Radius(0.0),
                 bg_bottom.alpha(0.0),
-                bg_bottom.alpha(0.85 * capsule_t),
+                bg_bottom.alpha(capsule_t),
                 vec2(0.0, 1.0),
             );
         }
@@ -2432,123 +2958,50 @@ impl App for OopyloApp {
             self.draw_player_bar(ctx, player_rect, bar_fade);
         }
 
-        // Keyboard shortcuts, checked after widgets: focused widgets
-        // (text fields, buttons, sliders) consume their keys first, so
-        // these only fire when nothing else took the key.
-        if self.show_shortcuts && ctx.input.take_key(Key::Char('?')) {
-            self.show_shortcuts = false;
-        }
-        let ctrl = ctx.input.modifiers.command;
-        let ctrl_digit: Option<usize> = if ctrl {
-            ctx.input.keys.iter().find_map(|(k, _)| match k {
-                Key::Char(c) if ('1'..='9').contains(c) => Some(*c as usize - '1' as usize),
-                _ => None,
-            })
-        } else {
-            None
-        };
-        if !self.show_shortcuts {
-            if ctrl && ctx.input.take_key(Key::Right) {
-                self.next_track(true);
-            } else if ctrl && ctx.input.take_key(Key::Left) {
-                self.prev_track();
-            } else if ctrl && ctx.input.take_key(Key::Char('b')) {
-                self.sidebar_open = !self.sidebar_open;
-            } else if ctrl
-                && (ctx.input.take_key(Key::Char('s')) || ctx.input.take_key(Key::Char(',')))
-            {
-                self.folder = F_SETTINGS;
-            } else if ctrl && ctx.input.take_key(Key::Char('h')) {
-                self.folder = F_HOME;
-            } else if ctrl && ctx.input.take_key(Key::Char('f')) {
-                if self.folder != F_SEARCH {
-                    self.folder = F_SEARCH;
-                } else if let Some(sid) = self.search_id {
-                    ctx.set_focus(Some(sid));
-                }
-            } else if ctrl && ctx.input.take_key(Key::Char('l')) {
-                self.folder = F_LYRICS;
-            } else if ctrl && ctx.input.take_key(Key::Char('q')) {
-                self.folder = F_QUEUE;
-            } else if ctrl && ctx.input.take_key(Key::Char('n')) {
-                self.folder = F_NOWPLAYING;
-            } else if let Some(n) = ctrl_digit {
-                // Page order matches folder indices 0..8 (Home first).
-                ctx.input.take_key(Key::Char((b'1' + n as u8) as char));
-                self.folder = n;
-            } else if ctx.input.take_key(Key::Escape) {
-                if self.lyrics_immersive {
-                    self.lyrics_immersive = false;
+        // Auto-hide pill: while the bar is tucked away it leaves a slim
+        // 6pt progress pill at the bottom edge (same x/width as the bar)
+        // so progress stays visible; approaching the bottom edge or any
+        // pointer movement reveals the full bar again.
+        if self.settings.appearance.auto_hide_player
+            && !immersive
+            && morph_e < 0.05
+            && player_t < 0.85
+        {
+            let alpha = ((0.85 - player_t) / 0.45).clamp(0.0, 1.0);
+            if alpha > 0.01 {
+                let dur = self
+                    .current_track
+                    .as_ref()
+                    .and_then(|t| t.duration_secs)
+                    .map(|s| s as f32)
+                    .or_else(|| self.audio.total_duration().map(|d| d.as_secs_f32()))
+                    .unwrap_or(0.0);
+                let frac = if dur > 0.0 {
+                    (self.seek_secs / dur).clamp(0.0, 1.0)
                 } else {
-                    self.folder = F_SEARCH;
+                    0.0
+                };
+                let pill = rect(
+                    player_rect.min.x,
+                    screen.max.y - 18.0,
+                    player_rect.width(),
+                    6.0,
+                );
+                let layer = ctx.layer(Id::new("player-pill"), Order::Bar);
+                let mut p = ctx.painter(layer, Rect::EVERYTHING);
+                p.fill(pill, Corner::Radius(3.0), pal.separator.alpha(alpha));
+                if frac > 0.0 {
+                    p.fill(
+                        rect(pill.min.x, pill.min.y, pill.width() * frac, 6.0),
+                        Corner::Radius(3.0),
+                        pal.accent.alpha(alpha),
+                    );
                 }
-            } else if !self.text_focus
-                && self.folder == F_LYRICS
-                && ctx.input.take_key(Key::Char('f'))
-            {
-                // Immersive lyrics: hide sidebar + player, keep only words.
-                self.lyrics_immersive = !self.lyrics_immersive;
-            } else if !self.text_focus && ctx.input.take_key(Key::Char('/')) {
-                self.folder = F_SEARCH;
-                if let Some(sid) = self.search_id {
-                    ctx.set_focus(Some(sid));
-                }
-            } else if !self.text_focus && ctx.input.take_key(Key::Char('?')) {
-                self.show_shortcuts = true;
-            } else if !self.text_focus && ctx.input.take_key(Key::Space) {
-                self.toggle_playback();
-            } else if !self.text_focus && ctx.input.take_key(Key::Right) {
-                self.seek_by(10.0);
-            } else if !self.text_focus && ctx.input.take_key(Key::Left) {
-                self.seek_by(-10.0);
-            } else if !self.text_focus && ctx.input.take_key(Key::Up) {
-                self.set_volume(self.library.volume + 0.1);
-            } else if !self.text_focus && ctx.input.take_key(Key::Down) {
-                self.set_volume(self.library.volume - 0.1);
             }
-        }
-        if self.folder < F_SETTINGS && ctx.input.take_key(Key::Enter) {
-            self.submit_search();
         }
 
-        if self.show_shortcuts {
-            let mut open = true;
-            let mut close_modal = false;
-            let pal = self.palette();
-            rust_glass::widgets::dialog::modal(
-                ctx,
-                Id::new("shortcuts-modal"),
-                &mut open,
-                420.0,
-                |ui| {
-                    ui.heading("Keyboard shortcuts");
-                    ui.space(theme::SPACE_8);
-                    for (keys, what) in settings_page::SHORTCUTS {
-                        ui.horizontal(|ui| {
-                            ui.vertical(120.0, |ui| {
-                                ui.styled_text(
-                                    keys,
-                                    TextStyle::new(theme::TYPE_13).weight(Weight::Semibold),
-                                    pal.text_primary,
-                                );
-                            });
-                            ui.caption(what);
-                        });
-                        ui.space(theme::SPACE_4);
-                    }
-                    ui.space(theme::SPACE_8);
-                    ui.horizontal(|ui| {
-                        if ui.button("Close").clicked() {
-                            close_modal = true;
-                        }
-                        ui.caption("Esc or ? closes");
-                    });
-                },
-            );
-            if !open || close_modal {
-                self.show_shortcuts = false;
-            }
-        }
+        self.handle_shortcuts(ctx);
+        self.draw_sibling_picker(ctx);
 
         // Floating drag pill following the pointer while reordering queue.
         if let (Some(drag_qi), Some(py), Some(ptr)) =
@@ -2735,7 +3188,10 @@ fn main() -> Result<(), String> {
     set_dpi_awareness();
     logging::init(&data_dir());
     let settings_path = data_dir().join("settings.json");
-    let settings = settings::Settings::load(&settings_path);
+    let (settings, settings_notice) = settings::Settings::load(&settings_path);
+    if let Some(n) = &settings_notice {
+        logging::log("settings", n);
+    }
     logging::set_verbose_audio(settings.audio.verbose_audio_logging);
     logging::log(
         "app",
@@ -2765,576 +3221,4 @@ fn main() -> Result<(), String> {
 }
 
 #[cfg(test)]
-mod tests {
-    use rust_glass::headless::Headless;
-    use rust_glass::input::Event;
-
-    use super::*;
-
-    #[test]
-    fn headless_row_click_plays_track() {
-        let lib_path =
-            std::env::temp_dir().join(format!("oopylo-test-library-{}.json", std::process::id()));
-        let set_path =
-            std::env::temp_dir().join(format!("oopylo-test-settings-{}.json", std::process::id()));
-        let _ = std::fs::remove_file(&lib_path);
-        let _ = std::fs::remove_file(&set_path);
-        let mut app = OopyloApp::with_paths(lib_path.clone(), set_path.clone());
-        app.library = Library::default();
-        app.library_path = lib_path;
-        // No session restore in tests: they drive the app from a known state.
-        app.settings.system.remember_page = false;
-        app.settings.playback.resume_last_song = false;
-        app.results = vec![TrackItem {
-            video_id: "hpSrLjc5SMs".to_string(),
-            title: "Wonderwall".to_string(),
-            artist: "Oasis".to_string(),
-            album: None,
-            duration: Some("4:19".to_string()),
-            duration_secs: Some(259),
-            artwork: None,
-        }];
-        let mut h = Headless::new(1100, 720, 1.0).expect("headless GPU context");
-        app.setup(&mut h.ctx);
-        h.settle(&mut app, 1.0);
-        h.step(
-            &mut app,
-            1.0 / 60.0,
-            &[Event::PointerMoved(vec2(360.0, 94.0))],
-        );
-        h.step(&mut app, 1.0 / 60.0, &[Event::PointerDown]);
-        h.step(&mut app, 1.0 / 60.0, &[Event::PointerUp]);
-        h.settle(&mut app, 0.5);
-        assert!(app.current_track.is_some(), "row click should select track");
-        assert!(
-            app.loading
-                || matches!(
-                    app.transport.state,
-                    Transport::Loading | Transport::Buffering | Transport::Playing
-                ),
-            "row click should start loading (loading={}, state={:?})",
-            app.loading,
-            app.transport.state
-        );
-        // Provider thread resolves/downloads in the background (real
-        // network + wall-clock); step frames until playback starts.
-        for _ in 0..300 {
-            h.step(&mut app, 1.0 / 60.0, &[]);
-            if app.transport.state == Transport::Playing {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(100));
-        }
-        assert_eq!(
-            app.transport.state,
-            Transport::Playing,
-            "track should reach Playing (status: {})",
-            app.status
-        );
-        assert_eq!(
-            app.library.queue.len(),
-            1,
-            "clicked track joins the queue exactly once (results are not auto-queued)"
-        );
-        assert_eq!(app.library.history.len(), 1, "play should record history");
-        std::thread::sleep(Duration::from_millis(600));
-        h.step(&mut app, 1.0 / 60.0, &[]);
-        assert!(
-            app.audio.position() > Duration::ZERO,
-            "playback position should advance"
-        );
-        // Queue view: drag the first Up next row down past the others.
-        app.library.queue = ["a", "b", "c"]
-            .iter()
-            .map(|id| TrackItem {
-                video_id: id.to_string(),
-                title: format!("Track {id}"),
-                artist: "Queue Tester".to_string(),
-                album: None,
-                duration: Some("3:00".to_string()),
-                duration_secs: Some(180),
-                artwork: None,
-            })
-            .collect();
-        app.queue_pos = None;
-        app.folder = F_QUEUE;
-        h.settle(&mut app, 0.5);
-        {
-            let pixels = h.pixels();
-            if let Some(buf) =
-                image::ImageBuffer::<image::Rgba<u8>, Vec<u8>>::from_raw(1100, 720, pixels)
-            {
-                let img = image::DynamicImage::ImageRgba8(buf);
-                let mut cursor = std::io::Cursor::new(Vec::new());
-                if img.write_to(&mut cursor, image::ImageFormat::Png).is_ok() {
-                    let _ = std::fs::write(
-                        std::env::temp_dir().join("oopylo-test-queue.png"),
-                        cursor.into_inner(),
-                    );
-                }
-            }
-        }
-        // Drag by the handle (left strip of the first Up next row).
-        h.step(
-            &mut app,
-            1.0 / 60.0,
-            &[Event::PointerMoved(vec2(258.0, 205.0))],
-        );
-        h.step(&mut app, 1.0 / 60.0, &[Event::PointerDown]);
-        for dy in (20..=140).step_by(20) {
-            h.step(
-                &mut app,
-                1.0 / 60.0,
-                &[Event::PointerMoved(vec2(258.0, 205.0 + dy as f32))],
-            );
-        }
-        h.step(&mut app, 1.0 / 60.0, &[Event::PointerUp]);
-        h.settle(&mut app, 0.5);
-        assert_ne!(
-            app.library.queue[0].video_id, "a",
-            "dragging first Up next row down should reorder the queue"
-        );
-
-        // Sidebar collapse: settle the spring open->closed, capture, restore.
-        app.sidebar_open = false;
-        h.settle(&mut app, 1.5);
-        {
-            let pixels = h.pixels();
-            if let Some(buf) =
-                image::ImageBuffer::<image::Rgba<u8>, Vec<u8>>::from_raw(1100, 720, pixels)
-            {
-                let img = image::DynamicImage::ImageRgba8(buf);
-                let mut cursor = std::io::Cursor::new(Vec::new());
-                if img.write_to(&mut cursor, image::ImageFormat::Png).is_ok() {
-                    let _ = std::fs::write(
-                        std::env::temp_dir().join("oopylo-test-collapsed.png"),
-                        cursor.into_inner(),
-                    );
-                }
-            }
-        }
-        app.sidebar_open = true;
-        h.settle(&mut app, 1.0);
-
-        // Lyrics: requested automatically on playback start; poll until done.
-        for _ in 0..300 {
-            h.step(&mut app, 1.0 / 60.0, &[]);
-            if !app.lyrics_loading {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(100));
-        }
-        assert!(!app.lyrics_loading, "lyrics request should complete");
-        assert!(
-            app.lyrics_data.is_some(),
-            "Wonderwall should have LRCLIB lyrics"
-        );
-        // Render the lyrics view headlessly and save a screenshot for
-        // manual inspection (layout/word-highlight check).
-        app.folder = F_LYRICS;
-        h.settle(&mut app, 0.5);
-        let pixels = h.pixels();
-        if let Some(buf) =
-            image::ImageBuffer::<image::Rgba<u8>, Vec<u8>>::from_raw(1100, 720, pixels)
-        {
-            let img = image::DynamicImage::ImageRgba8(buf);
-            let mut cursor = std::io::Cursor::new(Vec::new());
-            if img.write_to(&mut cursor, image::ImageFormat::Png).is_ok() {
-                let _ = std::fs::write(
-                    std::env::temp_dir().join("oopylo-test-lyrics.png"),
-                    cursor.into_inner(),
-                );
-            }
-        }
-        // Seek mid-song and capture again: current line at 30pt with
-        // sung/upcoming word colors should be visible.
-        let _ = app.audio.seek(Duration::from_secs(60));
-        std::thread::sleep(Duration::from_millis(800));
-        h.settle(&mut app, 0.5);
-        let pixels2 = h.pixels();
-        if let Some(buf) =
-            image::ImageBuffer::<image::Rgba<u8>, Vec<u8>>::from_raw(1100, 720, pixels2)
-        {
-            let img = image::DynamicImage::ImageRgba8(buf);
-            let mut cursor = std::io::Cursor::new(Vec::new());
-            if img.write_to(&mut cursor, image::ImageFormat::Png).is_ok() {
-                let _ = std::fs::write(
-                    std::env::temp_dir().join("oopylo-test-lyrics2.png"),
-                    cursor.into_inner(),
-                );
-            }
-        }
-        let _ = std::fs::remove_file(&app.library_path);
-    }
-
-    #[test]
-    fn headless_ellipsis_remove_and_undo() {
-        fn click(h: &mut Headless, app: &mut OopyloApp, x: f32, y: f32) {
-            h.step(app, 1.0 / 60.0, &[Event::PointerMoved(vec2(x, y))]);
-            h.step(app, 1.0 / 60.0, &[Event::PointerDown]);
-            h.step(app, 1.0 / 60.0, &[Event::PointerUp]);
-        }
-        let mut app = OopyloApp::with_paths(
-            std::env::temp_dir().join(format!("oopylo-test-undo-lib-{}.json", std::process::id())),
-            std::env::temp_dir().join(format!("oopylo-test-undo-set-{}.json", std::process::id())),
-        );
-        app.library = Library::default();
-        app.library_path =
-            std::env::temp_dir().join(format!("oopylo-test-undo-{}.json", std::process::id()));
-        app.settings.system.remember_page = false;
-        app.settings.playback.resume_last_song = false;
-        app.library.queue = ["a", "b", "c"]
-            .iter()
-            .map(|id| TrackItem {
-                video_id: id.to_string(),
-                title: format!("Track {id}"),
-                artist: "Queue Tester".to_string(),
-                album: None,
-                duration: Some("3:00".to_string()),
-                duration_secs: Some(180),
-                artwork: None,
-            })
-            .collect();
-        app.queue_pos = None;
-        app.folder = F_QUEUE;
-        let mut h = Headless::new(1100, 720, 1.0).expect("headless GPU context");
-        app.setup(&mut h.ctx);
-        h.settle(&mut app, 0.5);
-        // Hover the first Up next row, then click its ellipsis button.
-        h.step(
-            &mut app,
-            1.0 / 60.0,
-            &[Event::PointerMoved(vec2(400.0, 110.0))],
-        );
-        h.settle(&mut app, 0.4);
-        click(&mut h, &mut app, 1078.0, 112.0);
-        h.settle(&mut app, 0.8);
-        {
-            let pixels = h.pixels();
-            if let Some(buf) =
-                image::ImageBuffer::<image::Rgba<u8>, Vec<u8>>::from_raw(1100, 720, pixels)
-            {
-                let img = image::DynamicImage::ImageRgba8(buf);
-                let mut cursor = std::io::Cursor::new(Vec::new());
-                if img.write_to(&mut cursor, image::ImageFormat::Png).is_ok() {
-                    let _ = std::fs::write(
-                        std::env::temp_dir().join("oopylo-test-menu.png"),
-                        cursor.into_inner(),
-                    );
-                }
-            }
-        }
-        // Menu "Remove from queue" item (below the ellipsis anchor).
-        click(&mut h, &mut app, 960.0, 226.0);
-        h.settle(&mut app, 0.6);
-        assert_eq!(
-            app.library.queue.len(),
-            2,
-            "ellipsis Remove should shrink queue"
-        );
-        assert!(app.undo.is_some(), "remove should offer undo");
-        // Undo banner button (bar sits above the taller player).
-        click(&mut h, &mut app, 912.0, 594.0);
-        h.settle(&mut app, 0.6);
-        assert_eq!(app.library.queue.len(), 3, "undo should restore the queue");
-        let _ = std::fs::remove_file(&app.library_path);
-    }
-
-    fn sweep_track(id: &str, title: &str) -> TrackItem {
-        TrackItem {
-            video_id: id.to_string(),
-            title: title.to_string(),
-            artist: "Sweep Artist".to_string(),
-            album: Some("Sweep Album".to_string()),
-            duration: Some("3:20".to_string()),
-            duration_secs: Some(200),
-            artwork: None,
-        }
-    }
-
-    fn save_png(pixels: &[u8], w: u32, h: u32, name: &str) {
-        if let Some(buf) =
-            image::ImageBuffer::<image::Rgba<u8>, Vec<u8>>::from_raw(w, h, pixels.to_vec())
-        {
-            let img = image::DynamicImage::ImageRgba8(buf);
-            let mut cursor = std::io::Cursor::new(Vec::new());
-            if img.write_to(&mut cursor, image::ImageFormat::Png).is_ok() {
-                let _ = std::fs::write(std::env::temp_dir().join(name), cursor.into_inner());
-            }
-        }
-    }
-
-    /// Render every page at the minimum window size in both themes and save
-    /// screenshots for inspection. Proves nothing panics or clips to black
-    /// at 900x560; the images are the visual evidence.
-    #[test]
-    fn headless_screen_sweep() {
-        use crate::settings::ThemeMode;
-        let lib =
-            std::env::temp_dir().join(format!("oopylo-sweep-lib-{}.json", std::process::id()));
-        let set =
-            std::env::temp_dir().join(format!("oopylo-sweep-set-{}.json", std::process::id()));
-        let _ = std::fs::remove_file(&lib);
-        let _ = std::fs::remove_file(&set);
-        let mut app = OopyloApp::with_paths(lib.clone(), set.clone());
-        app.library = Library::default();
-        app.settings.system.remember_page = false;
-        app.settings.playback.resume_last_song = false;
-        app.results = vec![sweep_track("a", "Alpha"), sweep_track("b", "Beta")];
-        app.library.queue = vec![
-            sweep_track("a", "Alpha"),
-            sweep_track("b", "Beta"),
-            sweep_track("c", "Gamma"),
-            sweep_track("d", "Delta"),
-        ];
-        app.library.favorites = vec![sweep_track("a", "Alpha")];
-        app.library.history = vec![crate::library::HistoryEntry {
-            track: sweep_track("a", "Alpha"),
-            played_at: 1_700_000_000,
-        }];
-        app.library.playlists = vec![crate::library::Playlist {
-            name: "Road trip".to_string(),
-            tracks: Vec::new(),
-        }];
-        app.current_track = Some(sweep_track("a", "Alpha"));
-        app.queue_pos = Some(0);
-        app.lyrics_data = Some(std::rc::Rc::new(LyricsData::Timed(
-            (0..40)
-                .map(|i| crate::track::LyricLine {
-                    start: i as f64 * 5.0,
-                    text: format!("Line {i} of a long song with words that vary in length"),
-                    words: Vec::new(),
-                })
-                .collect(),
-        )));
-        app.lyrics_for_id = Some("a".to_string());
-        app.seek_secs = 42.0;
-        // Pretend we are 100 s into the song so the active line is mid-list
-        // (audio position is 0 in tests; the offset stands in for it).
-        app.library.lyrics_offset = 100.0;
-        let mut h = Headless::new(900, 560, 1.0).expect("headless GPU context");
-        app.setup(&mut h.ctx);
-        // A synthetic artwork so the blurred backdrop path is exercised
-        // (the sweep used to run with no images at all).
-        {
-            let n = 64u32;
-            let mut rgba = Vec::with_capacity((n * n * 4) as usize);
-            for y in 0..n {
-                for x in 0..n {
-                    rgba.extend_from_slice(&[(x * 4) as u8, (y * 4) as u8, 160, 255]);
-                }
-            }
-            let img = h.ctx.add_image(n, n, rgba);
-            app.artwork.insert("a".to_string(), img);
-        }
-        let pages: &[(&str, usize)] = &[
-            ("home", F_HOME),
-            ("search", F_SEARCH),
-            ("queue", F_QUEUE),
-            ("lyrics", F_LYRICS),
-            ("nowplaying", F_NOWPLAYING),
-            ("favorites", F_FAVORITES),
-            ("history", F_HISTORY),
-            ("downloads", F_DOWNLOADS),
-            ("settings", F_SETTINGS),
-            ("playlist", F_PLAYLIST_BASE),
-        ];
-        for (mode_name, mode) in [("light", ThemeMode::Light), ("dark", ThemeMode::Dark)] {
-            app.settings.appearance.theme = mode;
-            for (name, folder) in pages {
-                app.folder = *folder;
-                h.settle(&mut app, 0.35);
-                let pixels = h.pixels();
-                assert!(
-                    pixels.iter().any(|&b| b != 0),
-                    "{mode_name}/{name}: frame is entirely black"
-                );
-                save_png(
-                    &pixels,
-                    900,
-                    560,
-                    &format!("oopylo-sweep-{mode_name}-{name}.png"),
-                );
-            }
-        }
-        // Lyrics special cases: centered alignment and immersive mode.
-        app.settings.appearance.theme = ThemeMode::Light;
-        app.folder = F_LYRICS;
-        app.settings.lyrics.align = crate::settings::LyricsAlign::Center;
-        h.settle(&mut app, 0.35);
-        save_png(
-            &h.pixels(),
-            900,
-            560,
-            "oopylo-sweep-light-lyrics-center.png",
-        );
-        // Wide layout: the artwork column should sit centered in its
-        // column, not pinned to the top.
-        let mut h2 = Headless::new(1400, 800, 1.0).expect("headless GPU context");
-        app.setup(&mut h2.ctx);
-        h2.settle(&mut app, 0.6);
-        save_png(
-            &h2.pixels(),
-            1400,
-            800,
-            "oopylo-sweep-light-lyrics-wide.png",
-        );
-        // Immersive wide: the hidden player's controls should appear under
-        // the artwork.
-        app.lyrics_immersive = true;
-        h2.settle(&mut app, 0.9);
-        save_png(
-            &h2.pixels(),
-            1400,
-            800,
-            "oopylo-sweep-light-lyrics-wide-immersive.png",
-        );
-        // Queue drawer open under the controls.
-        app.lyrics_queue_open = true;
-        h2.settle(&mut app, 0.9);
-        save_png(
-            &h2.pixels(),
-            1400,
-            800,
-            "oopylo-sweep-light-lyrics-wide-queue.png",
-        );
-        // Drag the first Up next row down past the second one; the queue
-        // order must change (handle rects from the layout: 30px rows).
-        let before = app.library.queue[1].video_id.clone();
-        h2.step(
-            &mut app,
-            1.0 / 60.0,
-            &[Event::PointerMoved(vec2(39.0, 686.0))],
-        );
-        h2.step(&mut app, 1.0 / 60.0, &[Event::PointerDown]);
-        for dy in (10..=60).step_by(10) {
-            h2.step(
-                &mut app,
-                1.0 / 60.0,
-                &[Event::PointerMoved(vec2(39.0, 686.0 + dy as f32))],
-            );
-        }
-        h2.step(&mut app, 1.0 / 60.0, &[Event::PointerUp]);
-        h2.settle(&mut app, 0.5);
-        assert_ne!(
-            app.library.queue[1].video_id, before,
-            "drawer drag should reorder the queue"
-        );
-        // The same helper the right-click menu uses keeps `queue_pos` on the
-        // same track after a move.
-        let current = app.library.queue[0].video_id.clone();
-        app.queue_move(0, 2);
-        assert_eq!(app.library.queue[2].video_id, current);
-        assert_eq!(app.queue_pos, Some(2), "queue_pos follows the moved track");
-        app.lyrics_queue_open = false;
-        app.lyrics_immersive = false;
-        h2.settle(&mut app, 0.5);
-        app.lyrics_immersive = true;
-        h.settle(&mut app, 0.9);
-        save_png(
-            &h.pixels(),
-            900,
-            560,
-            "oopylo-sweep-light-lyrics-immersive.png",
-        );
-        app.lyrics_immersive = false;
-        app.settings.lyrics.align = crate::settings::LyricsAlign::Left;
-        // Mid-collapse: sidebar content should morph with the panel, not
-        // vanish at the end. Restore the sidebar first (the immersive shot
-        // left it collapsed), settle it open, then capture partway through
-        // the closing spring.
-        app.sidebar_open = true;
-        h.settle(&mut app, 1.2);
-        app.folder = F_HOME;
-        h.settle(&mut app, 0.5);
-        app.sidebar_open = false;
-        for _ in 0..15 {
-            h.step(&mut app, 1.0 / 60.0, &[]);
-        }
-        save_png(&h.pixels(), 900, 560, "oopylo-sweep-light-sidebar-mid.png");
-        app.sidebar_open = true;
-        h.settle(&mut app, 0.8);
-        // Drag the sidebar's right edge to resize it (persisted width).
-        h.step(
-            &mut app,
-            1.0 / 60.0,
-            &[Event::PointerMoved(vec2(190.0, 300.0))],
-        );
-        h.step(&mut app, 1.0 / 60.0, &[Event::PointerDown]);
-        for dx in (20..=70).step_by(10) {
-            h.step(
-                &mut app,
-                1.0 / 60.0,
-                &[Event::PointerMoved(vec2(190.0 + dx as f32, 300.0))],
-            );
-        }
-        h.step(&mut app, 1.0 / 60.0, &[Event::PointerUp]);
-        h.settle(&mut app, 0.5);
-        assert_eq!(
-            app.settings.appearance.sidebar_width,
-            Some(252.0),
-            "dragging the sidebar edge should set and persist its width"
-        );
-        // Double-click resets to automatic and must survive the drag.
-        for _ in 0..2 {
-            h.step(
-                &mut app,
-                1.0 / 60.0,
-                &[Event::PointerMoved(vec2(262.0, 300.0))],
-            );
-            h.step(&mut app, 1.0 / 60.0, &[Event::PointerDown]);
-            h.step(&mut app, 1.0 / 60.0, &[Event::PointerUp]);
-        }
-        h.settle(&mut app, 0.5);
-        assert_eq!(
-            app.settings.appearance.sidebar_width, None,
-            "double-click resets the sidebar width"
-        );
-        // Pulling below the full width snaps to the compact rail...
-        h.step(
-            &mut app,
-            1.0 / 60.0,
-            &[Event::PointerMoved(vec2(191.0, 300.0))],
-        );
-        h.step(&mut app, 1.0 / 60.0, &[Event::PointerDown]);
-        h.step(
-            &mut app,
-            1.0 / 60.0,
-            &[Event::PointerMoved(vec2(108.0, 300.0))],
-        );
-        h.step(&mut app, 1.0 / 60.0, &[Event::PointerUp]);
-        h.settle(&mut app, 0.5);
-        assert_eq!(
-            app.settings.appearance.sidebar_width,
-            Some(RAIL_W),
-            "compact drag lands on the icon rail"
-        );
-        // Settled rail: the vertical player takes over from the capsule.
-        h.settle(&mut app, 0.8);
-        assert!(
-            app.compact_player,
-            "settled compact rail activates the vertical rail player"
-        );
-        save_png(&h.pixels(), 900, 560, "oopylo-sweep-light-rail-player.png");
-        // ...and pulling further hides it entirely.
-        h.step(
-            &mut app,
-            1.0 / 60.0,
-            &[Event::PointerMoved(vec2(83.0, 300.0))],
-        );
-        h.step(&mut app, 1.0 / 60.0, &[Event::PointerDown]);
-        h.step(
-            &mut app,
-            1.0 / 60.0,
-            &[Event::PointerMoved(vec2(30.0, 300.0))],
-        );
-        h.step(&mut app, 1.0 / 60.0, &[Event::PointerUp]);
-        h.settle(&mut app, 0.5);
-        assert!(
-            !app.sidebar_open,
-            "dragging past the rail hides the sidebar"
-        );
-        let _ = std::fs::remove_file(&lib);
-        let _ = std::fs::remove_file(&set);
-    }
-}
+mod tests;

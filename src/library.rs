@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -35,6 +35,14 @@ impl DownloadRecord {
     }
 }
 
+/// A user-chosen sibling source: when `from_id` plays, use `to` instead
+/// (PLAN.md section 7 rule 3). Persisted so the choice survives restarts.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TrackOverride {
+    pub from_id: String,
+    pub to: TrackItem,
+}
+
 fn default_volume() -> f32 {
     0.7
 }
@@ -67,6 +75,109 @@ pub struct Library {
     pub recent_searches: Vec<String>,
     #[serde(default)]
     pub downloads: Vec<DownloadRecord>,
+    /// User sibling overrides (original id -> chosen source track).
+    #[serde(default)]
+    pub overrides: Vec<TrackOverride>,
+}
+
+/// Aggregated local listening statistics derived from history.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ListeningStats {
+    pub total_plays: usize,
+    pub total_secs: u64,
+    pub unique_songs: usize,
+    pub top_artist: Option<(String, usize)>,
+}
+
+impl Playlist {
+    /// Export this playlist as a standard UTF-8 `.m3u8` playlist file.
+    pub fn to_m3u8(&self) -> String {
+        let mut out = String::from("#EXTM3U\n");
+        out.push_str(&format!("#PLAYLIST:{}\n", self.name));
+        for t in &self.tracks {
+            let secs = t.duration_secs.map(|s| s as i64).unwrap_or(-1);
+            out.push_str(&format!("#EXTINF:{},{} - {}\n", secs, t.artist, t.title));
+            out.push_str(&format!("https://www.youtube.com/watch?v={}\n", t.video_id));
+        }
+        out
+    }
+
+    /// Parse a UTF-8 `.m3u8`/`.m3u` playlist back into tracks. YouTube
+    /// watch URLs carry the video id; EXTINF lines carry artist, title and
+    /// duration. Lines without a video id are skipped.
+    pub fn from_m3u8(text: &str, fallback_name: &str) -> Playlist {
+        let mut name = fallback_name.to_string();
+        let mut tracks: Vec<TrackItem> = Vec::new();
+        let mut pending: Option<(Option<u32>, String, String)> = None;
+        for raw in text.lines() {
+            let line = raw.trim();
+            if line.is_empty() {
+                continue;
+            }
+            if let Some(rest) = line.strip_prefix("#PLAYLIST:") {
+                let n = rest.trim();
+                if !n.is_empty() {
+                    name = n.to_string();
+                }
+            } else if let Some(inf) = line.strip_prefix("#EXTINF:") {
+                let body = &inf[..inf.len().min(256)];
+                let (secs_s, label) = match body.split_once(',') {
+                    Some((s, l)) => (s, l),
+                    None => (body, ""),
+                };
+                let secs = secs_s.trim().parse::<u32>().ok();
+                let (artist, title) = match label.split_once(" - ") {
+                    Some((a, t)) => (a.trim().to_string(), t.trim().to_string()),
+                    None => (String::new(), label.trim().to_string()),
+                };
+                pending = Some((secs, artist, title));
+            } else if line.starts_with('#') {
+                continue;
+            } else {
+                let vid = line.split('?').nth(1).and_then(|q| {
+                    q.split('&')
+                        .find_map(|kv| kv.strip_prefix("v=").map(|v| v.to_string()))
+                });
+                if let Some(id) = vid {
+                    let (secs, artist, title) =
+                        pending
+                            .take()
+                            .unwrap_or((None, String::new(), String::new()));
+                    tracks.push(TrackItem {
+                        video_id: id,
+                        title,
+                        artist,
+                        album: None,
+                        album_id: None,
+                        artist_id: None,
+                        duration: None,
+                        duration_secs: secs,
+                        artwork: None,
+                    });
+                } else {
+                    pending = None;
+                }
+            }
+        }
+        Playlist { name, tracks }
+    }
+}
+
+/// Move a damaged file aside under a unique `*.corrupt-<stamp>.json`
+/// name so no later save can overwrite it. Returns the new path. Shared
+/// by the library and settings stores (both had the `.bak` overwrite).
+pub(crate) fn preserve_corrupt(path: &Path) -> Option<PathBuf> {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let mut target = path.with_extension(format!("corrupt-{stamp}.json"));
+    let mut n = 1;
+    while target.exists() {
+        target = path.with_extension(format!("corrupt-{stamp}-{n}.json"));
+        n += 1;
+    }
+    std::fs::rename(path, &target).ok().map(|_| target)
 }
 
 impl Default for Library {
@@ -83,44 +194,61 @@ impl Default for Library {
             lyrics_offset: 0.0,
             recent_searches: Vec::new(),
             downloads: Vec::new(),
+            overrides: Vec::new(),
         }
     }
 }
 
 impl Library {
-    pub fn load(path: &Path) -> Self {
+    /// Load the library. Returns it plus a human-readable notice when a
+    /// damaged file was preserved and/or a backup was restored.
+    ///
+    /// A damaged file is moved to `library.corrupt-<stamp>.json` (a
+    /// unique name that later saves can never overwrite - the old code
+    /// parked it in `.bak`, which every save replaced), then the last
+    /// good `.bak` is tried before falling back to an empty library.
+    pub fn load(path: &Path) -> (Self, Option<String>) {
         let Ok(text) = std::fs::read_to_string(path) else {
-            return Self::default();
+            return (Self::default(), None);
         };
         match serde_json::from_str(&text) {
-            Ok(lib) => lib,
+            Ok(lib) => (lib, None),
             Err(_) => {
-                // Damaged file: preserve it as .bak before any later save
-                // can overwrite it, then start from an empty library.
+                let mut notice = "Library file was damaged".to_string();
+                if let Some(corrupt) = preserve_corrupt(path) {
+                    notice.push_str(&format!("; saved as {}", corrupt.display()));
+                }
                 let bak = path.with_extension("json.bak");
-                let _ = std::fs::copy(path, &bak);
-                Self::default()
+                if let Ok(bak_text) = std::fs::read_to_string(&bak) {
+                    if let Ok(lib) = serde_json::from_str(&bak_text) {
+                        notice.push_str(" and restored from the backup");
+                        return (lib, Some(notice));
+                    }
+                }
+                notice.push_str("; starting empty");
+                (Self::default(), Some(notice))
             }
         }
     }
 
     /// Atomic-ish save: back up the current file to .bak, write temp file
-    /// in the same directory, then rename over the original.
-    pub fn save(&self, path: &Path) {
+    /// in the same directory, then rename over the original. Errors are
+    /// returned so the caller can surface them instead of losing data
+    /// silently.
+    pub fn save(&self, path: &Path) -> Result<(), String> {
         if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("create {}: {e}", parent.display()))?;
         }
-        let Ok(text) = serde_json::to_string_pretty(self) else {
-            return;
-        };
+        let text =
+            serde_json::to_string_pretty(self).map_err(|e| format!("serialize library: {e}"))?;
         let tmp = path.with_extension("json.tmp");
-        if std::fs::write(&tmp, text).is_ok() {
-            if path.exists() {
-                let bak = path.with_extension("json.bak");
-                let _ = std::fs::copy(path, &bak);
-            }
-            let _ = std::fs::rename(&tmp, path);
+        std::fs::write(&tmp, text).map_err(|e| format!("write {}: {e}", tmp.display()))?;
+        if path.exists() {
+            let bak = path.with_extension("json.bak");
+            std::fs::copy(path, &bak).map_err(|e| format!("back up {}: {e}", bak.display()))?;
         }
+        std::fs::rename(&tmp, path).map_err(|e| format!("replace {}: {e}", path.display()))
     }
 
     pub fn toggle_favorite(&mut self, track: &TrackItem) {
@@ -145,6 +273,44 @@ impl Library {
             },
         );
         self.history.truncate(200);
+    }
+
+    /// Instant local search matches for live search: case-insensitive
+    /// substring on title/artist over favorites, queue, history, and
+    /// playlist tracks, deduped by video ID in that source order.
+    /// Pure and cheap (a few hundred tracks); empty query matches nothing.
+    pub fn local_matches(&self, query: &str) -> Vec<TrackItem> {
+        let q = query.trim().to_lowercase();
+        if q.is_empty() {
+            return Vec::new();
+        }
+        let mut out: Vec<TrackItem> = Vec::new();
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut consider = |t: &TrackItem, out: &mut Vec<TrackItem>| {
+            if out.len() >= 12 || seen.contains(&t.video_id) {
+                return;
+            }
+            let hay = format!("{} {}", t.title.to_lowercase(), t.artist.to_lowercase());
+            if hay.contains(&q) {
+                seen.insert(t.video_id.clone());
+                out.push(t.clone());
+            }
+        };
+        for t in &self.favorites {
+            consider(t, &mut out);
+        }
+        for t in &self.queue {
+            consider(t, &mut out);
+        }
+        for h in &self.history {
+            consider(&h.track, &mut out);
+        }
+        for p in &self.playlists {
+            for t in &p.tracks {
+                consider(t, &mut out);
+            }
+        }
+        out
     }
 
     /// Append unless the track (by video ID or as the same song) is already
@@ -214,6 +380,50 @@ impl Library {
         self.download_of(video_id).is_some()
     }
 
+    /// Compute local listening stats from history.
+    pub fn listening_stats(&self) -> ListeningStats {
+        let mut unique = std::collections::HashSet::new();
+        let mut artist_counts: std::collections::HashMap<&str, usize> =
+            std::collections::HashMap::new();
+        let mut total_secs: u64 = 0;
+        for h in &self.history {
+            unique.insert(h.track.video_id.as_str());
+            total_secs += h.track.duration_secs.unwrap_or(0) as u64;
+            let artist = h.track.artist.trim();
+            if !artist.is_empty() {
+                *artist_counts.entry(artist).or_insert(0) += 1;
+            }
+        }
+        let top_artist = artist_counts
+            .into_iter()
+            .max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(a.0)))
+            .map(|(name, count)| (name.to_string(), count));
+        ListeningStats {
+            total_plays: self.history.len(),
+            total_secs,
+            unique_songs: unique.len(),
+            top_artist,
+        }
+    }
+
+    /// Shuffle upcoming queue tracks starting at `start` in place (leaves the
+    /// currently playing track untouched). Returns `true` if reordered.
+    pub fn shuffle_upcoming(&mut self, start: usize, seed: u64) -> bool {
+        if start + 1 >= self.queue.len() {
+            return false;
+        }
+        let slice = &mut self.queue[start..];
+        let mut state = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        for i in (1..slice.len()).rev() {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            let j = (state as usize) % (i + 1);
+            slice.swap(i, j);
+        }
+        true
+    }
+
     /// Insert or replace the record for a track (deduped by video ID).
     pub fn upsert_download(&mut self, record: DownloadRecord) {
         if let Some(existing) = self
@@ -234,67 +444,31 @@ impl Library {
             .position(|r| r.video_id() == video_id)?;
         Some(self.downloads.remove(pos))
     }
-}
 
-/// Content-based Home picks: score every known track by affinity
-/// (favorites, recent plays, playlists, downloads, queue), add a
-/// deterministic per-day exploration jitter, and take the best `limit`.
-/// Local data only - no network, no scraping.
-#[allow(clippy::too_many_arguments)]
-pub fn home_picks(
-    history: &[HistoryEntry],
-    favorites: &[TrackItem],
-    queue: &[TrackItem],
-    playlists: &[Playlist],
-    downloads: &[DownloadRecord],
-    exclude_video_id: Option<&str>,
-    seed: u64,
-    limit: usize,
-) -> Vec<TrackItem> {
-    let mut scored: Vec<(TrackItem, f64)> = Vec::new();
-    let add = |t: &TrackItem, score: f64, scored: &mut Vec<(TrackItem, f64)>| {
-        if Some(t.video_id.as_str()) == exclude_video_id {
-            return;
-        }
-        if let Some(existing) = scored
-            .iter_mut()
-            .find(|(x, _)| crate::track::same_song(x, t))
-        {
-            existing.1 += score;
-        } else {
-            scored.push((t.clone(), score));
-        }
-    };
-    for (i, h) in history.iter().enumerate() {
-        // Recency: the newest play is worth the most, fading with age.
-        let recency = (3.0 - i as f64 * 0.08).max(0.4);
-        add(&h.track, recency, &mut scored);
+    /// The user's chosen source for `video_id`, if any.
+    pub fn override_for(&self, video_id: &str) -> Option<&TrackItem> {
+        self.overrides
+            .iter()
+            .find(|o| o.from_id == video_id)
+            .map(|o| &o.to)
     }
-    for t in favorites {
-        add(t, 4.0, &mut scored);
+
+    /// Save `to` as the source for `from`. Any override pointing the other
+    /// way is dropped so a pair can never ping-pong.
+    pub fn set_override(&mut self, from: &TrackItem, to: TrackItem) {
+        self.overrides
+            .retain(|o| o.from_id != from.video_id && o.from_id != to.video_id);
+        self.overrides.push(TrackOverride {
+            from_id: from.video_id.clone(),
+            to,
+        });
     }
-    for pl in playlists {
-        for t in &pl.tracks {
-            add(t, 1.2, &mut scored);
-        }
+
+    pub fn clear_override(&mut self, video_id: &str) -> bool {
+        let before = self.overrides.len();
+        self.overrides.retain(|o| o.from_id != video_id);
+        self.overrides.len() != before
     }
-    for d in downloads {
-        add(&d.track, 1.5, &mut scored);
-    }
-    for t in queue {
-        add(t, 0.6, &mut scored);
-    }
-    // Exploration: deterministic jitter seeded per day, so the list
-    // rotates daily without reshuffling on every frame.
-    let mut rng = seed | 1;
-    for (_, s) in scored.iter_mut() {
-        rng ^= rng << 13;
-        rng ^= rng >> 7;
-        rng ^= rng << 17;
-        *s += (rng % 1000) as f64 / 1000.0 * 1.8;
-    }
-    scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-    scored.into_iter().take(limit).map(|(t, _)| t).collect()
 }
 
 #[cfg(test)]
@@ -308,10 +482,61 @@ mod tests {
             title: "Wonderwall".to_string(),
             artist: "Oasis".to_string(),
             album: Some("(What's the Story) Morning Glory?".to_string()),
+            album_id: None,
+            artist_id: None,
             duration: Some("4:19".to_string()),
             duration_secs: Some(259),
             artwork: Some("https://example.com/art.jpg".to_string()),
         }
+    }
+
+    fn mk(id: &str, title: &str, artist: &str) -> TrackItem {
+        TrackItem {
+            video_id: id.to_string(),
+            title: title.to_string(),
+            artist: artist.to_string(),
+            album: None,
+            album_id: None,
+            artist_id: None,
+            duration: None,
+            duration_secs: None,
+            artwork: None,
+        }
+    }
+
+    #[test]
+    fn local_matches_and_stale_seq_drop() {
+        let mut lib = Library::default();
+        lib.favorites.push(mk("f1", "Blue Sky", "Some Artist"));
+        lib.queue.push(mk("q1", "Skyline", "Other"));
+        // Same video in history must not duplicate the favorite hit.
+        lib.history.push(HistoryEntry {
+            track: mk("f1", "Blue Sky", "Some Artist"),
+            played_at: 3,
+        });
+        lib.history.push(HistoryEntry {
+            track: mk("h1", "Under Blue Belgian Sky", "X"),
+            played_at: 2,
+        });
+        lib.playlists.push(Playlist {
+            name: "P".to_string(),
+            tracks: vec![mk("p1", "Cloudy", "Blue Band")],
+        });
+
+        let hits = lib.local_matches("blue");
+        let ids: Vec<&str> = hits.iter().map(|t| t.video_id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec!["f1", "h1", "p1"],
+            "favorite, history, playlist hits; deduped"
+        );
+
+        let hits = lib.local_matches("SKY");
+        let ids: Vec<&str> = hits.iter().map(|t| t.video_id.as_str()).collect();
+        assert_eq!(ids, vec!["f1", "q1", "h1"], "case-insensitive on title");
+
+        assert!(lib.local_matches("").is_empty());
+        assert!(lib.local_matches("zzz-no-match").is_empty());
     }
 
     #[test]
@@ -383,8 +608,8 @@ mod tests {
         });
         let path =
             std::env::temp_dir().join(format!("oopylo-library-test-{}.json", std::process::id()));
-        lib.save(&path);
-        let loaded = Library::load(&path);
+        lib.save(&path).unwrap();
+        let (loaded, _) = Library::load(&path);
         let _ = std::fs::remove_file(&path);
         assert_eq!(loaded.downloads.len(), 1);
         assert_eq!(loaded.queue.len(), 2);
@@ -394,104 +619,178 @@ mod tests {
     }
 
     #[test]
-    fn home_picks_score_dedupe_exclude_and_limit() {
-        let mk = |id: &str, title: &str| TrackItem {
+    fn stats_m3u8_and_shuffle_upcoming() {
+        let mut lib = Library::default();
+        let t1 = TrackItem {
+            video_id: "id1".into(),
+            title: "Song One".into(),
+            artist: "Artist A".into(),
+            album: None,
+            album_id: None,
+            artist_id: None,
+            duration: None,
+            duration_secs: Some(180),
+            artwork: None,
+        };
+        let mut t2 = t1.clone();
+        t2.video_id = "id2".into();
+        t2.title = "Song Two".into();
+        t2.artist = "Artist B".into();
+        t2.duration_secs = Some(240);
+        lib.record_history(&t1, 100);
+        lib.record_history(&t2, 200);
+        // Re-playing t1 moves it to the front instead of duplicating it.
+        lib.record_history(&t1, 300);
+        assert_eq!(lib.history.len(), 2);
+
+        let stats = lib.listening_stats();
+        assert_eq!(stats.total_plays, 2);
+        assert_eq!(stats.total_secs, 420);
+        assert_eq!(stats.unique_songs, 2);
+        assert_eq!(stats.top_artist, Some(("Artist A".into(), 1)));
+
+        let pl = Playlist {
+            name: "Roadtrip".into(),
+            tracks: vec![t1.clone(), t2.clone()],
+        };
+        let m3u = pl.to_m3u8();
+        assert!(m3u.starts_with("#EXTM3U\n#PLAYLIST:Roadtrip\n"));
+        assert!(m3u.contains("#EXTINF:180,Artist A - Song One\n"));
+        assert!(m3u.contains("https://www.youtube.com/watch?v=id2\n"));
+
+        lib.queue = vec![t1.clone(), t2.clone(), t1.clone(), t2.clone()];
+        assert!(lib.shuffle_upcoming(1, 42));
+        assert_eq!(lib.queue[0].video_id, "id1", "current track stays put");
+    }
+
+    #[test]
+    fn overrides_set_clear_and_never_cycle() {
+        let mut lib = Library::default();
+        let mk = |id: &str| TrackItem {
             video_id: id.to_string(),
-            title: title.to_string(),
+            title: format!("Song {id}"),
             artist: "A".to_string(),
             album: None,
+            album_id: None,
+            artist_id: None,
             duration: None,
             duration_secs: None,
             artwork: None,
         };
-        let hist = vec![
-            HistoryEntry {
-                track: mk("h1", "Recent one"),
-                played_at: 30,
-            },
-            HistoryEntry {
-                track: mk("h2", "Recent two"),
-                played_at: 20,
-            },
-        ];
-        let favs = vec![mk("f1", "Fav one"), mk("h1", "Recent one")];
-        let queue = vec![mk("q1", "Queued")];
-        let playlists = vec![Playlist {
-            name: "P".into(),
-            tracks: vec![mk("p1", "From playlist")],
-        }];
-        let downloads = vec![DownloadRecord {
-            track: mk("d1", "Downloaded"),
-            file_name: "d1.mp4".into(),
-            lyrics_file_name: None,
-            size_bytes: 1,
-        }];
-        let picks = home_picks(
-            &hist,
-            &favs,
-            &queue,
-            &playlists,
-            &downloads,
-            Some("h2"),
-            42,
-            10,
-        );
-        let ids: Vec<&str> = picks.iter().map(|t| t.video_id.as_str()).collect();
-        assert!(!ids.contains(&"h2"), "current track excluded");
-        assert_eq!(
-            ids.iter().filter(|id| **id == "h1").count(),
-            1,
-            "deduped across sources"
-        );
-        for expected in ["f1", "q1", "p1", "d1"] {
-            assert!(ids.contains(&expected), "{expected} missing: {ids:?}");
-        }
-        // A favorite (4.0) outranks a merely queued track (0.6).
-        let pos = |id: &str| ids.iter().position(|x| *x == id).unwrap();
-        assert!(pos("f1") < pos("q1"));
-        // Deterministic for a seed.
-        let again = home_picks(
-            &hist,
-            &favs,
-            &queue,
-            &playlists,
-            &downloads,
-            Some("h2"),
-            42,
-            10,
-        );
-        assert_eq!(
-            again.iter().map(|t| &t.video_id).collect::<Vec<_>>(),
-            picks.iter().map(|t| &t.video_id).collect::<Vec<_>>()
-        );
-        // Limit and empty input.
-        assert_eq!(
-            home_picks(&hist, &favs, &queue, &playlists, &downloads, None, 7, 2).len(),
-            2
-        );
-        assert!(home_picks(&[], &[], &[], &[], &[], None, 1, 5).is_empty());
+        let a = mk("a");
+        let b = mk("b");
+        lib.set_override(&a, b.clone());
+        assert_eq!(lib.override_for("a").unwrap().video_id, "b");
+        // Choosing the other way drops the first mapping (no ping-pong).
+        lib.set_override(&b, a.clone());
+        assert!(lib.override_for("a").is_none());
+        assert_eq!(lib.override_for("b").unwrap().video_id, "a");
+        assert!(lib.clear_override("b"));
+        assert!(!lib.clear_override("b"));
+        assert!(lib.override_for("b").is_none());
     }
 
     #[test]
-    fn corrupt_file_is_backed_up_not_wiped() {
-        let path = std::env::temp_dir().join(format!(
-            "oopylo-library-corrupt-{}.json",
-            std::process::id()
-        ));
+    fn m3u8_roundtrip_preserves_tracks() {
+        let pl = Playlist {
+            name: "Roadtrip".into(),
+            tracks: vec![
+                TrackItem {
+                    video_id: "abc123".into(),
+                    title: "Wonderwall".into(),
+                    artist: "Oasis".into(),
+                    album: None,
+                    album_id: None,
+                    artist_id: None,
+                    duration: None,
+                    duration_secs: Some(259),
+                    artwork: None,
+                },
+                TrackItem {
+                    video_id: "def456".into(),
+                    title: "No Duration Song".into(),
+                    artist: "Someone".into(),
+                    album: None,
+                    album_id: None,
+                    artist_id: None,
+                    duration: None,
+                    duration_secs: None,
+                    artwork: None,
+                },
+            ],
+        };
+        let parsed = Playlist::from_m3u8(&pl.to_m3u8(), "fallback");
+        assert_eq!(parsed.name, "Roadtrip");
+        assert_eq!(parsed.tracks.len(), 2);
+        assert_eq!(parsed.tracks[0].video_id, "abc123");
+        assert_eq!(parsed.tracks[0].title, "Wonderwall");
+        assert_eq!(parsed.tracks[0].artist, "Oasis");
+        assert_eq!(parsed.tracks[0].duration_secs, Some(259));
+        assert_eq!(parsed.tracks[1].video_id, "def456");
+        assert_eq!(parsed.tracks[1].title, "No Duration Song");
+        assert_eq!(parsed.tracks[1].duration_secs, None);
+    }
+
+    #[test]
+    fn corrupt_file_is_preserved_across_saves() {
+        let dir =
+            std::env::temp_dir().join(format!("oopylo-library-corrupt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("library.json");
         std::fs::write(&path, "{not json").unwrap();
-        let loaded = Library::load(&path);
+        let (loaded, notice) = Library::load(&path);
         assert!(loaded.queue.is_empty());
-        let bak = path.with_extension("json.bak");
-        let backed_up = std::fs::read_to_string(&bak).unwrap_or_default();
-        assert_eq!(
-            backed_up, "{not json",
-            "corrupt file must be preserved in .bak"
+        assert!(
+            notice.unwrap_or_default().contains("damaged"),
+            "load recovery must be reported"
         );
-        // A later save must not destroy the backup either.
-        loaded.save(&path);
-        let bak_after = std::fs::read_to_string(&bak).unwrap_or_default();
-        assert_eq!(bak_after, "{not json");
-        let _ = std::fs::remove_file(&path);
-        let _ = std::fs::remove_file(&bak);
+        // Two saves (the second backs the first up to .bak) must not
+        // destroy the preserved original - the old .bak slot was
+        // overwritten by the very next save.
+        loaded.save(&path).unwrap();
+        loaded.save(&path).unwrap();
+        let corrupt = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .find(|e| e.file_name().to_string_lossy().contains("corrupt"))
+            .expect("damaged file kept under a unique name");
+        assert_eq!(
+            std::fs::read_to_string(corrupt.path()).unwrap(),
+            "{not json"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn damaged_file_recovers_from_backup() {
+        let dir = std::env::temp_dir().join(format!("oopylo-library-bak-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("library.json");
+        let good = Library {
+            queue: vec![TrackItem {
+                video_id: "abc123".into(),
+                title: "Kept".into(),
+                artist: "Backup".into(),
+                album: None,
+                album_id: None,
+                artist_id: None,
+                duration: None,
+                duration_secs: Some(200),
+                artwork: None,
+            }],
+            ..Default::default()
+        };
+        std::fs::write(
+            path.with_extension("json.bak"),
+            serde_json::to_string(&good).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(&path, "{damaged").unwrap();
+        let (loaded, notice) = Library::load(&path);
+        assert_eq!(loaded.queue.len(), 1, "backup content restored");
+        assert!(notice.unwrap_or_default().contains("backup"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

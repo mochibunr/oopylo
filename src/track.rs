@@ -8,6 +8,10 @@ pub struct TrackItem {
     #[serde(default)]
     pub album: Option<String>,
     #[serde(default)]
+    pub album_id: Option<String>,
+    #[serde(default)]
+    pub artist_id: Option<String>,
+    #[serde(default)]
     pub duration: Option<String>,
     #[serde(default)]
     pub duration_secs: Option<u32>,
@@ -29,7 +33,6 @@ impl TrackItem {
             (None, None) => "--:--".to_string(),
         }
     }
-
 }
 
 /// Lowercase alphanumeric form, for duplicate detection.
@@ -56,6 +59,30 @@ pub fn same_song(a: &TrackItem, b: &TrackItem) -> bool {
         (Some(x), Some(y)) => x.abs_diff(y) <= 2,
         _ => true,
     }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+pub struct AlbumRef {
+    pub browse_id: String,
+    pub title: String,
+    #[serde(default)]
+    pub artist: Option<String>,
+    #[serde(default)]
+    pub year: Option<String>,
+    #[serde(default)]
+    pub thumbnail: Option<String>,
+    #[serde(default)]
+    pub track_count: Option<u32>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+pub struct ArtistRef {
+    pub browse_id: String,
+    pub name: String,
+    #[serde(default)]
+    pub subscribers: Option<String>,
+    #[serde(default)]
+    pub thumbnail: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -108,6 +135,8 @@ mod tests {
             title: title.to_string(),
             artist: artist.to_string(),
             album: None,
+            album_id: None,
+            artist_id: None,
             duration: None,
             duration_secs: dur,
             artwork: None,

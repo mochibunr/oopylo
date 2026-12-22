@@ -1,12 +1,8 @@
 use std::collections::HashSet;
-use std::time::Duration;
 
 use rust_glass::prelude::*;
 
-use crate::rows::{
-    draw_repeat_glyph, draw_shuffle_glyph, plain_heart_button, plain_icon_button, seek_line,
-    track_row, RowAction, RowKind,
-};
+use crate::rows::{plain_heart_button, plain_icon_button, track_row, RowAction, RowKind};
 use crate::track::format_time;
 use crate::transport::Transport;
 use crate::views::{empty_state, row_key};
@@ -117,92 +113,41 @@ impl OopyloApp {
                 }
                 ui.space(12.0);
 
-                // Transport.
-
-                let repeat_tip = if self.library.repeat {
-                    "Repeat: one"
-                } else if self.library.repeat_all {
-                    "Repeat: all"
-                } else {
-                    "Repeat: off"
-                };
-                ui.horizontal_centered(|ui| {
-                    let sh =
-                        plain_icon_button(ui, vec2(32.0, 32.0), "Shuffle", |p, c, hov, held| {
-                            let col = if self.library.shuffle {
-                                crate::theme::accent()
-                            } else if hov || held {
-                                pal.text_primary
-                            } else {
-                                pal.text_tertiary
-                            };
-                            draw_shuffle_glyph(p, c, 18.0, col);
-                        });
-                    if sh.clicked() {
-                        act_shuffle = true;
-                    }
-                    ui.add_enabled(can_prev, |ui| {
-                        let r = ui.icon_button(Icon::Backward);
-                        if r.on_hover_text(ui, "Previous").clicked() {
-                            act_prev = true;
-                        }
-                    });
-                    let is_playing = matches!(
+                // Transport (shared row: shuffle prev play next repeat,
+                // morphing play glyph, repeat-one badge).
+                let view = crate::player_ui::TransportView {
+                    shuffle: self.library.shuffle,
+                    repeat_active: self.library.repeat || self.library.repeat_all,
+                    repeat_one: self.library.repeat,
+                    can_prev,
+                    can_next,
+                    has_current: true,
+                    playing: matches!(
                         self.transport.state,
                         Transport::Playing | Transport::Buffering
-                    );
-                    let play_icon = if is_playing {
-                        Icon::Pause
-                    } else {
-                        Icon::Play
-                    };
-                    let tip = if is_playing { "Pause" } else { "Play" };
-                    let r = ui.add(
-                        Button::new("")
-                            .icon(play_icon)
-                            .large()
-                            .tinted(crate::theme::accent()),
-                    );
-                    if r.on_hover_text(ui, tip).clicked() {
-                        act_toggle = true;
-                    }
-                    ui.add_enabled(can_next, |ui| {
-                        let r = ui.icon_button(Icon::Forward);
-                        if r.on_hover_text(ui, "Next").clicked() {
-                            act_next = true;
-                        }
-                    });
-                    let repeat_active = self.library.repeat || self.library.repeat_all;
-                    let one_layout =
-                        ui.layout_text("1", &TextStyle::new(8.0).weight(Weight::Semibold));
-                    let rp =
-                        plain_icon_button(ui, vec2(32.0, 32.0), repeat_tip, |p, c, hov, held| {
-                            let col = if repeat_active {
-                                crate::theme::accent()
-                            } else if hov || held {
-                                pal.text_primary
-                            } else {
-                                pal.text_tertiary
-                            };
-                            draw_repeat_glyph(p, c, 18.0, col);
-                            if self.library.repeat {
-                                // Same "1" badge box as the player capsule.
-                                let br = rect(c.x + 3.0, c.y + 2.0, 9.0, 9.0);
-                                p.fill(br, Corner::Radius(3.0), pal.accent);
-                                p.text(
-                                    vec2(
-                                        br.center().x - one_layout.size.x / 2.0,
-                                        br.center().y - one_layout.size.y / 2.0,
-                                    ),
-                                    &one_layout,
-                                    pal.on_accent,
-                                );
-                            }
-                        });
-                    if rp.clicked() {
-                        act_repeat = true;
-                    }
-                });
+                    ),
+                };
+                let motion = self.motion();
+                let ta = crate::player_ui::transport_row(
+                    ui,
+                    &pal,
+                    &motion,
+                    &view,
+                    &crate::player_ui::TransportRowOpts {
+                        btn: 32.0,
+                        play: 44.0,
+                        play_circle: 38.0,
+                        glyph: 18.0,
+                        spacing: 6.0,
+                        shuffle_repeat: true,
+                        seed: "np-play-morph",
+                    },
+                );
+                act_prev = ta.prev;
+                act_toggle = ta.toggle;
+                act_next = ta.next;
+                act_shuffle = ta.shuffle;
+                act_repeat = ta.repeat;
 
                 // Seek.
                 let dur_f32 = cur
@@ -220,13 +165,19 @@ impl OopyloApp {
                 };
                 ui.horizontal_centered(|ui| {
                     ui.caption(&cur_label);
-                    let seek = seek_line(ui, &mut self.seek_secs, dur_f32, seek_w);
+                    let sctx = self.seek_ctx(pal.calm);
+                    let seek = crate::seek_bar::seek_line(
+                        ui,
+                        &pal,
+                        &mut self.seek_secs,
+                        dur_f32,
+                        seek_w,
+                        22.0,
+                        false,
+                        &sctx,
+                    );
                     self.seek_dragging = seek.dragging;
-                    if let Some(s) = seek.live {
-                        if (s - self.last_scrub_seek).abs() >= 2.0 {
-                            seek_live = Some(s);
-                        }
-                    }
+                    seek_live = crate::player_ui::throttle_seek(self.last_scrub_seek, seek.live);
                     if let Some(s) = seek.released {
                         seek_request = Some(s);
                     }
@@ -254,16 +205,20 @@ impl OopyloApp {
                         act_queue = true;
                     }
                     ui.caption("Volume");
-                    let vol_resp =
-                        ui.add(Slider::new(&mut self.library.volume, 0.0..=1.0).width(150.0));
-                    if vol_resp.changed() {
-                        volume_changed = true;
-                    }
-                    if vol_resp.held {
-                        self.vol_dragging = true;
-                    } else if self.vol_dragging {
-                        self.vol_dragging = false;
-                        volume_drag_ended = true;
+                    // The slider needs real width; the capsule still carries
+                    // volume when the page is narrow.
+                    if avail_w >= 520.0 {
+                        let vol_resp =
+                            ui.add(Slider::new(&mut self.library.volume, 0.0..=1.0).width(150.0));
+                        if vol_resp.changed() {
+                            volume_changed = true;
+                        }
+                        if vol_resp.held {
+                            self.vol_dragging = true;
+                        } else if self.vol_dragging {
+                            self.vol_dragging = false;
+                            volume_drag_ended = true;
+                        }
                     }
                 });
 
@@ -277,19 +232,36 @@ impl OopyloApp {
                     // row centers for the release hit-test, and the dragged
                     // row makes room for itself (space offset).
                     let drag_preview = self.queue_drag_target();
+                    crate::views::scroll_focused_into_view(
+                        ui,
+                        "nowplaying",
+                        &self.queue_centers,
+                        self.list_focus,
+                        crate::theme::metrics().row_h,
+                    );
                     self.queue_centers.clear();
                     for qi in start..self.library.queue.len() {
                         let top_y = ui.next_pos().y;
                         let center_y = top_y + crate::theme::metrics().row_h / 2.0;
                         self.queue_centers.push((qi, center_y));
-                        let drop_above = matches!(drag_preview, Some((from, to)) if to == qi && to < from);
-                        let drop_below = matches!(drag_preview, Some((from, to)) if to == qi && to > from);
+                        let drop_above =
+                            matches!(drag_preview, Some((from, to)) if to == qi && to < from);
+                        let drop_below =
+                            matches!(drag_preview, Some((from, to)) if to == qi && to > from);
                         if drop_above {
                             let x0 = ui.next_pos().x;
                             let w = ui.available_width();
                             let mut p = ui.painter();
-                            p.fill(rect(x0 + 6.0, top_y - 1.0, (w - 12.0).max(20.0), 2.0), Corner::Circular(1.0), pal.accent);
-                            p.fill(rect(x0 + 2.0, top_y - 3.5, 7.0, 7.0), Corner::Circular(3.5), pal.accent);
+                            p.fill(
+                                rect(x0 + 6.0, top_y - 1.0, (w - 12.0).max(20.0), 2.0),
+                                Corner::Circular(1.0),
+                                pal.accent,
+                            );
+                            p.fill(
+                                rect(x0 + 2.0, top_y - 3.5, 7.0, 7.0),
+                                Corner::Circular(3.5),
+                                pal.accent,
+                            );
                         }
                         let is_dragged = self.drag_idx == Some(qi);
                         if is_dragged {
@@ -310,6 +282,7 @@ impl OopyloApp {
                             playlist_names,
                             &mut self.hover_key,
                             row_key(RowKind::Queue, qi, &t.video_id),
+                            self.list_focus == Some(qi),
                         );
                         if is_dragged {
                             ui.opacity = 1.0;
@@ -319,8 +292,16 @@ impl OopyloApp {
                             let x0 = ui.next_pos().x;
                             let w = ui.available_width();
                             let mut p = ui.painter();
-                            p.fill(rect(x0 + 6.0, bot_y - 1.0, (w - 12.0).max(20.0), 2.0), Corner::Circular(1.0), pal.accent);
-                            p.fill(rect(x0 + 2.0, bot_y - 3.5, 7.0, 7.0), Corner::Circular(3.5), pal.accent);
+                            p.fill(
+                                rect(x0 + 6.0, bot_y - 1.0, (w - 12.0).max(20.0), 2.0),
+                                Corner::Circular(1.0),
+                                pal.accent,
+                            );
+                            p.fill(
+                                rect(x0 + 2.0, bot_y - 3.5, 7.0, 7.0),
+                                Corner::Circular(3.5),
+                                pal.accent,
+                            );
                         }
                         if let Some(a) = a {
                             row_outcome = Some((qi, a));
@@ -330,23 +311,7 @@ impl OopyloApp {
             });
 
         // Apply transport flags (no ui borrow active here).
-        if let Some(s) = seek_live {
-            self.last_scrub_seek = s;
-            if self.transport.state != Transport::Ended {
-                let _ = self.audio.seek(Duration::from_secs_f32(s.max(0.0)));
-            }
-        }
-        if seek_request.is_some() {
-            self.last_scrub_seek = 0.0;
-        }
-        if let Some(s) = seek_request {
-            let d = Duration::from_secs_f32(s.max(0.0));
-            if self.transport.state == Transport::Ended {
-                self.seek_ended(d);
-            } else if let Err(e) = self.audio.seek(d) {
-                self.status = e;
-            }
-        }
+        crate::player_ui::apply_seek(self, seek_live, seek_request);
         if volume_changed {
             let v = self.library.volume;
             self.audio.set_volume(v);

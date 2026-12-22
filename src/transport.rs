@@ -266,6 +266,22 @@ pub fn can_resume(ahead: u64) -> bool {
     ahead >= RESUME_AHEAD
 }
 
+/// Whether low buffered-ahead data should pause playback. Near the end of a
+/// known-size stream there is nothing left to fetch: pausing can never
+/// satisfy the resume threshold again and would oscillate pause/resume until
+/// EOF (audible stutter), so the hysteresis stands down there.
+pub fn should_pause_for_buffer(complete: bool, ahead: u64, remaining: Option<u64>) -> bool {
+    if complete {
+        return false;
+    }
+    if let Some(rem) = remaining {
+        if rem <= LOW_AHEAD {
+            return false;
+        }
+    }
+    should_buffer(ahead)
+}
+
 /// A position captured before a source switch, applied once after it.
 /// `peek` never consumes, so a failed recovery keeps the point for the
 /// next attempt.
@@ -449,5 +465,27 @@ mod tests {
         assert!(!should_buffer(LOW_AHEAD));
         assert!(!can_resume(LOW_AHEAD));
         assert!(can_resume(RESUME_AHEAD));
+    }
+
+    #[test]
+    fn buffer_hysteresis_stands_down_at_stream_end() {
+        // Nothing left to fetch: pausing would oscillate until EOF.
+        assert!(!should_pause_for_buffer(false, 0, Some(LOW_AHEAD)));
+        assert!(!should_pause_for_buffer(false, 16 * 1024, Some(64 * 1024)));
+        assert!(!should_pause_for_buffer(true, 0, None));
+        assert!(!should_pause_for_buffer(true, 0, Some(10 * 1024 * 1024)));
+        // Mid-track low buffer still pauses (real underrun protection).
+        assert!(should_pause_for_buffer(
+            false,
+            LOW_AHEAD - 1,
+            Some(10 * 1024 * 1024)
+        ));
+        assert!(should_pause_for_buffer(false, 0, None));
+        // Plenty buffered: no pause.
+        assert!(!should_pause_for_buffer(
+            false,
+            LOW_AHEAD,
+            Some(10 * 1024 * 1024)
+        ));
     }
 }

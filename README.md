@@ -33,7 +33,7 @@
 | **Lyrics** | LRCLIB synced lyrics — word-by-word wipe when timings exist, otherwise line-synced; active line stays centered, distance blur, click-to-seek, lyrics offset adjustable in Settings, immersive mode (press `F`) with transport under the artwork |
 | **Home** | Local recommendations only — scored from favorites, history, playlists, and downloads; no account, no tracking |
 | **Library** | Playlists, favorites, auto-recorded history, downloads — all persisted across restarts |
-| **Player** | Floating capsule with elapsed/total time, draggable seek line with hover preview, volume popover, sleep timer, Buffering/Reconnecting states |
+| **Player** | Slim centered floating bar (≤860pt) with 44pt artwork, dead-center transport, top-edge seek scrub with hover time preview, elapsed/total in the subtitle, volume popover, sleep timer, Buffering/Reconnecting states; optional auto-hide pill and idle-fade in Settings > Appearance; seek bars use the Material 3 style family (Classic, M3, Wavy, Expressive, Dotted) with customizable thumb, wave, gap and stop dot — live-previewed in Settings > Appearance > Seek bar |
 | **Sidebar** | Morphing collapse to an icon rail, draggable edge (snap to rail, pull to hide, double-click to reset), sliding selection highlight; in the rail a vertical player fills the bottom space (artwork, seek, transport, shuffle/repeat) in place of the capsule |
 | **System** | OS media keys and flyout (Windows SMTC, Linux MPRIS), full Settings page (theme, accent, audio device, buffer, lyrics, cache, diagnostics) |
 
@@ -106,7 +106,9 @@ notes are the commit message, verbatim.
 |---|---|
 | `Space` | Play / pause |
 | `←` / `→` | Seek ∓/± 10 s |
-| `↑` / `↓` | Volume |
+| `↑` / `↓` | Navigate the track list (`Ctrl` + arrows: volume) |
+| `Home` / `End` | First / last row in the list |
+| `Enter` (list focused) | Play the focused row |
 | `Ctrl` + `←` / `→` | Previous / next track |
 | `Ctrl` + `B` | Collapse / expand sidebar |
 | `Ctrl` + `H` / `F` / `L` / `Q` / `N` / `S` / `,` | Home / Search / Lyrics / Queue / Now Playing / Settings |
@@ -114,8 +116,8 @@ notes are the commit message, verbatim.
 | `/` | Search |
 | `F` (on Lyrics) | Immersive lyrics on/off |
 | `?` | Shortcut overlay |
-| `Esc` | Exit immersive, else back to Search |
-| `Enter` (any page) | Search |
+| `Esc` | Exit immersive, leave a browse page, else step back one page |
+| `Enter` | Search while the search field is focused; play the focused row in a list |
 
 Plain keys never steal input while a text field has focus.
 
@@ -126,8 +128,8 @@ playback with recovery, persistent smart queue, playlists, favorites, history,
 synced lyrics, OS media controls, keyboard shortcuts, and the app icon.
 Arch Linux verification is pending — see `spikes/ARCH-RESULTS.md`.
 
-Not yet built: album/artist pages, M3U import/export, gapless playback,
-installers.
+Not yet built: gapless playback, installers. (Album/artist pages and
+M3U import/export are built.)
 
 ## Project docs
 

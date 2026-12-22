@@ -125,6 +125,13 @@ impl StreamBuffer {
         self.lock().playhead
     }
 
+    /// Bytes left from the reader's position to the end of the stream,
+    /// when the total size is known.
+    pub fn remaining(&self) -> Option<u64> {
+        let st = self.lock();
+        st.total.map(|t| t.saturating_sub(st.playhead))
+    }
+
     /// Stop the fetcher and let waiting readers return EOF.
     pub fn abort(&self) {
         let mut st = self.lock();

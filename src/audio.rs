@@ -13,11 +13,13 @@
 
 use std::fs::File;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rodio::{Decoder, DeviceSinkBuilder, MixerDeviceSink, Player, Source};
 
+use crate::dsp::{DspParams, DspSource};
 use crate::logging;
 use crate::stream::{BufferStatus, StreamBuffer};
 
@@ -27,10 +29,27 @@ enum SourceKind {
     Buffer(Arc<StreamBuffer>),
 }
 
+/// Fading-out secondary deck during an overlapping equal-power crossfade.
+struct OutgoingDeck {
+    player: Player,
+    buffer: Option<Arc<StreamBuffer>>,
+    started: Instant,
+    duration: Duration,
+    start_vol: f32,
+}
+
 pub struct AudioEngine {
-    _sink: Option<MixerDeviceSink>,
+    sink: Option<MixerDeviceSink>,
     player: Option<Player>,
+    outgoing: Option<OutgoingDeck>,
     source: Option<SourceKind>,
+    /// Shared lock-free DSP params (10-band EQ, loudness normalization).
+    dsp: Arc<DspParams>,
+    /// Source-time playhead of the active deck (input frames consumed),
+    /// shared with its `DspSource`. Independent of the speed setting.
+    source_pos: Option<Arc<AtomicU64>>,
+    /// Sample rate of the active source (frames -> seconds).
+    source_rate: u32,
     /// Duration the decoder reported for the current source, if any.
     total: Option<Duration>,
     /// Last position seen while the player was alive, kept so a device
@@ -47,9 +66,13 @@ impl AudioEngine {
     pub fn new(device_name: Option<&str>) -> Self {
         let device_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let mut engine = Self {
-            _sink: None,
+            sink: None,
             player: None,
+            outgoing: None,
             source: None,
+            dsp: Arc::new(DspParams::new()),
+            source_pos: None,
+            source_rate: 44_100,
             total: None,
             last_pos: Duration::ZERO,
             volume: 0.7,
@@ -122,13 +145,10 @@ impl AudioEngine {
         let sink = builder
             .open_sink_or_fallback()
             .map_err(|e| format!("open output stream: {e}"))?;
-        let was_paused = self
-            .player
-            .as_ref()
-            .map(|p| p.is_paused())
-            .unwrap_or(false);
+        let was_paused = self.player.as_ref().map(|p| p.is_paused()).unwrap_or(false);
         let player = Player::connect_new(sink.mixer());
-        self._sink = Some(sink);
+        self.outgoing = None;
+        self.sink = Some(sink);
         self.player = Some(player);
         if let Ok(mut s) = self.device_error.lock() {
             *s = None;
@@ -180,10 +200,84 @@ impl AudioEngine {
             // The stream is dead; drop the player so every call is safe and
             // the UI can offer a reopen.
             self.last_pos = self.position();
+            self.outgoing = None;
             self.player = None;
-            self._sink = None;
+            self.sink = None;
         }
         err
+    }
+
+    /// Update live Audio Studio DSP parameters (lock-free).
+    pub fn set_dsp(&self, a: &crate::settings::AudioSettings) {
+        self.dsp.update(
+            a.eq_enabled,
+            &a.eq_bands_db,
+            a.speed,
+            a.bass_db,
+            a.reverb,
+            a.normalize_volume,
+        );
+    }
+
+    /// True while a previous track is still fading out on the outgoing deck.
+    pub fn is_crossfading(&self) -> bool {
+        self.outgoing.is_some()
+    }
+
+    /// Move the active deck into the outgoing fade-out slot and spin up a
+    /// fresh active deck on the same mixer so the next track overlaps with an
+    /// equal-power cosine/sine crossfade.
+    pub fn begin_crossfade(&mut self, duration: Duration) {
+        let Some(sink) = &self.sink else {
+            return;
+        };
+        let Some(old_player) = self.player.take() else {
+            return;
+        };
+        let old_buf = match self.source.take() {
+            Some(SourceKind::Buffer(b)) => Some(b),
+            _ => None,
+        };
+        if let Some(prev) = self.outgoing.take() {
+            prev.player.stop();
+            if let Some(b) = prev.buffer {
+                b.abort();
+            }
+        }
+        self.outgoing = Some(OutgoingDeck {
+            player: old_player,
+            buffer: old_buf,
+            started: Instant::now(),
+            duration: duration.max(Duration::from_millis(200)),
+            start_vol: self.volume,
+        });
+        let fresh = Player::connect_new(sink.mixer());
+        fresh.set_volume(0.0);
+        self.player = Some(fresh);
+        self.total = None;
+        self.source_pos = None;
+        self.last_pos = Duration::ZERO;
+    }
+
+    /// Drive any active outgoing crossfade deck. Returns `true` while a
+    /// crossfade is still animating (so the UI requests another repaint).
+    pub fn tick_crossfade(&mut self) -> bool {
+        let Some(out) = self.outgoing.as_ref() else {
+            return false;
+        };
+        let p = (out.started.elapsed().as_secs_f32() / out.duration.as_secs_f32()).clamp(0.0, 1.0);
+        let fade_out = (p * std::f32::consts::FRAC_PI_2).cos();
+        out.player.set_volume(out.start_vol * fade_out);
+        if p >= 1.0 || out.player.empty() {
+            if let Some(done) = self.outgoing.take() {
+                done.player.stop();
+                if let Some(b) = done.buffer {
+                    b.abort();
+                }
+            }
+            return false;
+        }
+        true
     }
 
     fn append_source(&mut self) -> Result<(), String> {
@@ -197,7 +291,10 @@ impl AudioEngine {
                 let decoder =
                     Decoder::try_from(file).map_err(|e| format!("decode audio file: {e}"))?;
                 self.total = decoder.total_duration();
-                player.append(decoder);
+                let wrapped = DspSource::new(decoder, Arc::clone(&self.dsp));
+                self.source_pos = Some(wrapped.position_frames());
+                self.source_rate = wrapped.sample_rate().get().max(1);
+                player.append(wrapped);
             }
             Some(SourceKind::Buffer(buf)) => {
                 let reader = buf
@@ -206,7 +303,10 @@ impl AudioEngine {
                 let decoder =
                     Decoder::new_mp4(reader).map_err(|e| format!("decode stream: {e}"))?;
                 self.total = decoder.total_duration();
-                player.append(decoder);
+                let wrapped = DspSource::new(decoder, Arc::clone(&self.dsp));
+                self.source_pos = Some(wrapped.position_frames());
+                self.source_rate = wrapped.sample_rate().get().max(1);
+                player.append(wrapped);
             }
             None => return Err("no audio source loaded".to_string()),
         }
@@ -263,6 +363,12 @@ impl AudioEngine {
     /// Drop the current source entirely (track change). Aborts the stream
     /// fetcher so a switched-away track stops downloading.
     pub fn release(&mut self) {
+        if let Some(out) = self.outgoing.take() {
+            out.player.stop();
+            if let Some(b) = out.buffer {
+                b.abort();
+            }
+        }
         if let Some(SourceKind::Buffer(b)) = &self.source {
             b.abort();
         }
@@ -271,6 +377,7 @@ impl AudioEngine {
         }
         self.source = None;
         self.total = None;
+        self.source_pos = None;
         self.last_pos = Duration::ZERO;
     }
 
@@ -313,18 +420,21 @@ impl AudioEngine {
         }
     }
 
-    /// Current play position. Once the device is gone, the last known
-    /// position is returned so a reopen can resume there.
+    /// Current play position in SOURCE time (the song's own timeline).
+    /// Counted by the DSP source in input frames, so a speed change in Audio
+    /// Studio never desyncs lyrics, the seek bar or end detection. Once the
+    /// device is gone, the last known position is returned so a reopen can
+    /// resume there.
     pub fn position(&mut self) -> Duration {
-        if let Some(p) = &self.player {
-            let pos = p.get_pos();
+        if let Some(frames) = &self.source_pos {
+            let secs = frames.load(Ordering::Relaxed) as f64 / self.source_rate.max(1) as f64;
+            let pos = Duration::from_secs_f64(secs);
             if pos > self.last_pos {
                 self.last_pos = pos;
             }
-            pos
-        } else {
-            self.last_pos
+            return pos;
         }
+        self.last_pos
     }
 
     pub fn seek(&mut self, pos: Duration) -> Result<(), String> {
@@ -346,5 +456,10 @@ impl AudioEngine {
     pub fn buffer_health(&self) -> Option<(BufferStatus, u64, u64)> {
         let buf = self.buffer()?;
         Some((buf.status(), buf.ahead(), buf.playhead()))
+    }
+
+    /// Bytes left in the stream from the playhead, when the size is known.
+    pub fn buffer_remaining(&self) -> Option<u64> {
+        self.buffer().and_then(|b| b.remaining())
     }
 }

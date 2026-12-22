@@ -2,8 +2,8 @@ use rust_glass::paint::Painter;
 use rust_glass::prelude::*;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::theme::Palette;
-use crate::track::{format_time, TrackItem};
+use crate::theme::{self, Palette};
+use crate::track::TrackItem;
 
 /// The most recently opened menu, so only one is ever open at a time.
 static LAST_MENU: AtomicU64 = AtomicU64::new(u64::MAX);
@@ -45,15 +45,19 @@ pub(crate) fn context_menu_one(
 pub enum RowKind {
     Home,
     Search,
+    /// Instant local matches shown while a remote search is in flight.
+    Local,
     Queue,
     NowPlaying,
     Favorites,
     History,
     Downloads,
     Playlist,
+    Album,
+    ArtistTop,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum RowAction {
     Play,
     PlayNext,
@@ -62,6 +66,10 @@ pub enum RowAction {
     ToggleDownload,
     Remove,
     AddToPlaylist(usize),
+    OpenAlbum(String),
+    OpenArtist(String),
+    /// Open the "other versions" picker for this row's track.
+    OtherVersions,
     /// Drag handle pressed (queue reorder, handled by the caller).
     DragPressed,
     /// Drag handle held; payload is this frame's pointer dy.
@@ -74,10 +82,31 @@ pub(crate) fn truncate(s: &str, max_chars: usize) -> String {
     if s.chars().count() <= max_chars {
         return s.to_string();
     }
-    let keep = max_chars.saturating_sub(3);
+    let keep = max_chars.saturating_sub(1);
     let mut out: String = s.chars().take(keep).collect();
-    out.push_str("...");
+    out.push('…');
     out
+}
+
+/// Truncate `text` with an ellipsis so its rendered width fits `max_w`
+/// in `style`. Binary search over character counts (one layout when the
+/// full text already fits). Unlike the char-count `truncate`, this is
+/// script-fair: CJK glyphs are ~2x Latin width and no longer overflow.
+pub(crate) fn fit_text(ui: &mut Ui, text: &str, style: &TextStyle, max_w: f32) -> String {
+    if ui.layout_text(text, style).size.x <= max_w {
+        return text.to_string();
+    }
+    let total = text.chars().count();
+    let (mut lo, mut hi) = (1usize, total);
+    while lo < hi {
+        let mid = (lo + hi).div_ceil(2);
+        if ui.layout_text(&truncate(text, mid), style).size.x <= max_w {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    truncate(text, lo.max(1))
 }
 
 /// Plain (non-glass) icon button for content-layer actions: no surface
@@ -226,104 +255,8 @@ pub(crate) fn plain_heart_button(ui: &mut Ui, favored: bool) -> Response {
     })
 }
 
-/// Result of one seek-line interaction.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct SeekOutcome {
-    /// The pointer is holding the line this frame.
-    pub dragging: bool,
-    /// A live position while dragging (apply throttled seeks).
-    pub live: Option<f32>,
-    /// The final position when the pointer is released.
-    pub released: Option<f32>,
-}
-
-/// Progress/seek line: a 4px track with an accent played portion in a 22px
-/// tall drag strip, a thumb that grows on hover, and a hover time preview.
-/// Updates `value` live while held.
-pub(crate) fn seek_line(ui: &mut Ui, value: &mut f32, max: f32, width: f32) -> SeekOutcome {
-    let resp = ui.allocate_response(vec2(width, 22.0), Sense::Drag);
-    let r = resp.rect;
-    let mut frac = if max > 0.0 {
-        (*value / max).clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
-    let mut out = SeekOutcome {
-        dragging: resp.held,
-        ..Default::default()
-    };
-    if let Some(p) = resp.pointer {
-        let f = ((p.x - r.min.x) / r.width().max(1.0)).clamp(0.0, 1.0);
-        if resp.held || resp.pressed {
-            frac = f;
-            *value = f * max;
-            if resp.held {
-                out.live = Some(*value);
-            }
-        }
-        if resp.released {
-            *value = f * max;
-            frac = f;
-            out.released = Some(*value);
-        }
-    }
-    let hovered = resp.hovered();
-    let grow = ui.ctx.animate(
-        resp.id.with("grow"),
-        if hovered || resp.held { 1.0 } else { 0.0 },
-        rust_glass::animation::Tuning::SNAP,
-    );
-    // Hover preview: the time under the pointer (layout before painting).
-    let hover_frac = resp
-        .pointer
-        .map(|p| ((p.x - r.min.x) / r.width().max(1.0)).clamp(0.0, 1.0));
-    let hover_label = match (hovered, hover_frac) {
-        (true, Some(f)) => Some((
-            f,
-            ui.layout_text(&format_time((f * max) as u32), &TextStyle::new(10.0)),
-        )),
-        _ => None,
-    };
-    let mut p = ui.painter();
-    let cy = r.center().y;
-    // 4px capsule track.
-    p.fill(
-        rect(r.min.x, cy - 2.0, r.width(), 4.0),
-        Corner::Radius(2.0),
-        Color::BLACK.alpha(0.14),
-    );
-    if frac > 0.0 {
-        p.fill(
-            rect(r.min.x, cy - 2.0, r.width() * frac, 4.0),
-            Corner::Radius(2.0),
-            crate::theme::accent(),
-        );
-    }
-    let thumb_r = 3.5 + 2.5 * grow;
-    let cx = r.min.x + r.width() * frac;
-    p.fill(
-        rect(cx - thumb_r, cy - thumb_r, thumb_r * 2.0, thumb_r * 2.0),
-        Corner::Circular(thumb_r),
-        crate::theme::accent(),
-    );
-    if let Some((f, layout)) = hover_label {
-        let x =
-            (r.min.x + r.width() * f - layout.size.x / 2.0).clamp(r.min.x, r.max.x - layout.size.x);
-        let label_rect = rect(x - 4.0, r.min.y - 2.0, layout.size.x + 8.0, 16.0);
-        p.fill(label_rect, Corner::Radius(4.0), Color::BLACK.alpha(0.72));
-        p.text(
-            vec2(x, label_rect.center().y - layout.size.y / 2.0),
-            &layout,
-            Color::WHITE,
-        );
-        p.fill(
-            rect(r.min.x + r.width() * f, r.min.y, 1.0, r.height()),
-            Corner::Radius(0.0),
-            Color::BLACK.alpha(0.25),
-        );
-    }
-    out
-}
+// Seek bars live in `seek_bar.rs` (Material styles); the interaction
+// outcome type moved with the renderer.
 
 /// Soft gray pill button with a red icon (playlist header Play/Shuffle,
 /// red-text Delete variant when `danger`).
@@ -338,7 +271,7 @@ pub(crate) fn soft_pill_button(
     tooltip: &str,
 ) -> Response {
     let pal = Palette::new(ui.ctx.theme.dark, ui.ctx.theme.accent);
-    let style = TextStyle::new(12.0).weight(Weight::Semibold);
+    let style = TextStyle::new(theme::TYPE_12).weight(Weight::Semibold);
     let tl = ui.layout_text(label, &style);
     let icon_w = if icon.is_some() || shuffle_glyph {
         18.0 + 7.0
@@ -392,12 +325,15 @@ pub(crate) fn soft_pill_button(
 
 /// The one "more actions" menu used by every row kind, from both the
 /// ellipsis button and a right-click on the row.
+#[allow(clippy::too_many_arguments)]
 fn row_menu(
     ui: &mut Ui,
     kind: RowKind,
     favored: bool,
     downloaded: bool,
     playlist_names: &[String],
+    album_id: Option<&str>,
+    artist_id: Option<&str>,
     chosen: &mut Option<RowAction>,
 ) {
     let fav_label = if favored {
@@ -465,6 +401,28 @@ fn row_menu(
             *chosen = Some(RowAction::Remove);
         }
     }
+    if ui
+        .add(MenuItem::new("Other versions").icon(Icon::Music))
+        .clicked()
+    {
+        *chosen = Some(RowAction::OtherVersions);
+    }
+    if let Some(id) = album_id {
+        if ui
+            .add(MenuItem::new("Open album").icon(Icon::Folder))
+            .clicked()
+        {
+            *chosen = Some(RowAction::OpenAlbum(id.to_string()));
+        }
+    }
+    if let Some(id) = artist_id {
+        if ui
+            .add(MenuItem::new("Open artist").icon(Icon::User))
+            .clicked()
+        {
+            *chosen = Some(RowAction::OpenArtist(id.to_string()));
+        }
+    }
 }
 
 /// One plain track row (44px): [drag handle] number-or-art |
@@ -485,6 +443,7 @@ pub fn track_row(
     playlist_names: &[String],
     hover_key: &mut Option<u64>,
     row_key: u64,
+    focused: bool,
 ) -> Option<RowAction> {
     let pal = Palette::new(ui.ctx.theme.dark, ui.ctx.theme.accent);
     let metrics = crate::theme::metrics();
@@ -533,6 +492,12 @@ pub fn track_row(
         }
         let resp = ui.allocate_response(vec2(click_w, row_h), Sense::Click);
         let r = resp.rect;
+        // Publish the focused row's menu anchor: a keyboard shortcut can
+        // then open the same menu the ellipsis / right-click opens.
+        if focused {
+            ui.ctx
+                .set(Id::new("focused-row-menu"), Some((resp.id.with("ctx"), r)));
+        }
         if resp.hovered() {
             *hover_key = Some(row_key);
         }
@@ -563,7 +528,7 @@ pub fn track_row(
             Some(n) => {
                 let nl = ui.layout_text(
                     &n.to_string(),
-                    &TextStyle::new(13.0).weight(if current {
+                    &TextStyle::new(theme::TYPE_13).weight(if current {
                         Weight::Semibold
                     } else {
                         Weight::Regular
@@ -571,21 +536,27 @@ pub fn track_row(
                 );
                 (r.min.x + 30.0, Some(nl))
             }
-            None => (r.min.x + 46.0, None),
+            // Artwork ends at +6+metrics.art; keep a real gap after it
+            // (a fixed +46 overlapped the art at Comfortable density).
+            None => (r.min.x + 6.0 + metrics.art + 10.0, None),
         };
-        let avail_chars = ((click_w - 190.0) / 6.2).clamp(8.0, 100.0) as usize;
+        // Measured, not char-counted: the column width is known here and
+        // CJK glyphs are about twice as wide as Latin ones.
+        let text_w = (click_w - 190.0).max(24.0);
         let title_weight = if current {
             Weight::Semibold
         } else {
             Weight::Medium
         };
-        let title_text = truncate(&track.title, avail_chars);
+        let title_style = TextStyle::new(theme::TYPE_13).weight(title_weight);
+        let title_text = fit_text(ui, &track.title, &title_style, text_w);
         let title_truncated = title_text != track.title;
-        let tl = ui.layout_text(&title_text, &TextStyle::new(13.0).weight(title_weight));
-        let artist_text = truncate(&track.artist, avail_chars);
+        let tl = ui.layout_text(&title_text, &title_style);
+        let artist_style = TextStyle::new(theme::TYPE_11);
+        let artist_text = fit_text(ui, &track.artist, &artist_style, text_w);
         let artist_truncated = artist_text != track.artist;
-        let al = ui.layout_text(&artist_text, &TextStyle::new(11.0));
-        let dl = ui.layout_text(&track.duration_text(), &TextStyle::new(11.0));
+        let al = ui.layout_text(&artist_text, &artist_style);
+        let dl = ui.layout_text(&track.duration_text(), &TextStyle::new(theme::TYPE_11));
         let mut p = ui.painter();
         match number {
             Some(_) => {
@@ -660,6 +631,20 @@ pub fn track_row(
             Corner::Radius(0.0),
             pal.separator,
         );
+        // Keyboard focus ring (Tab into the list, arrows move it).
+        if focused {
+            p.stroke(
+                rect(
+                    row_x0 + 1.0,
+                    r.min.y + 1.0,
+                    (full_w - 2.0).max(0.0),
+                    row_h - 2.0,
+                ),
+                Corner::Radius(7.0),
+                1.5,
+                pal.accent,
+            );
+        }
         if resp.clicked() {
             action = Some(RowAction::Play);
         }
@@ -671,21 +656,28 @@ pub fn track_row(
         }
 
         // Favorite: filled accent when saved, outline on hover otherwise.
-        let fav_tip = if favored {
-            "Remove from favorites"
-        } else {
-            "Add to favorites"
-        };
-        let heart = plain_icon_button(ui, vec2(28.0, 28.0), fav_tip, |p, c, hov, held| {
-            if favored {
-                p.icon(c, 16.0, Icon::Heart, pal.accent);
-            } else if hov || held || show_actions {
-                draw_heart_outline(p, c, 16.0, pal.text_secondary);
+        // Only allocated while visible: an always-allocated invisible button
+        // would swallow clicks meant for the row.
+        if favored || show_actions {
+            let fav_tip = if favored {
+                "Remove from favorites"
+            } else {
+                "Add to favorites"
+            };
+            let heart = plain_icon_button(ui, vec2(28.0, 28.0), fav_tip, |p, c, hov, held| {
+                if favored {
+                    p.icon(c, 16.0, Icon::Heart, pal.accent);
+                } else if hov || held || show_actions {
+                    draw_heart_outline(p, c, 16.0, pal.text_secondary);
+                }
+            });
+            any_hovered |= heart.hovered();
+            if heart.clicked() {
+                action = Some(RowAction::ToggleFavorite);
             }
-        });
-        any_hovered |= heart.hovered();
-        if heart.clicked() {
-            action = Some(RowAction::ToggleFavorite);
+        } else {
+            // Reserve the slot so hover never shifts the row.
+            let _ = ui.allocate_response(vec2(28.0, 28.0), Sense::Hover);
         }
         if show_actions {
             let ell_resp =
@@ -710,6 +702,8 @@ pub fn track_row(
                 favored,
                 downloaded,
                 playlist_names,
+                track.album_id.as_deref(),
+                track.artist_id.as_deref(),
                 &mut menu_chosen,
             );
         });

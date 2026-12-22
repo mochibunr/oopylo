@@ -8,9 +8,10 @@
 
 use rust_glass::color::Color;
 use rust_glass::context::Context;
+use rust_glass::material::Material;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use crate::settings::{Appearance, Density, ThemeMode};
+use crate::settings::{Appearance, Density, ThemeMode, UiStyle};
 
 /// The accent is read by plain-painted code all over the app; a tiny global
 /// keeps every surface on the one user-selected accent without threading a
@@ -53,8 +54,11 @@ pub fn concentric(outer: f32, inset: f32) -> f32 {
     (outer - inset).max(RADIUS_4)
 }
 
-// Type scale, in points.
+// Type scale, in points. Screen code uses these (via `TypeRole` where a
+// named role fits) instead of raw sizes; 11 is the legibility floor for
+// metadata text.
 pub const TYPE_11: f32 = 11.0;
+pub const TYPE_12: f32 = 12.0;
 pub const TYPE_13: f32 = 13.0;
 pub const TYPE_15: f32 = 15.0;
 pub const TYPE_17: f32 = 17.0;
@@ -70,6 +74,14 @@ pub enum TypeRole {
     RowTitle,
     RowSubtitle,
     PageTitle,
+    /// Shelf/section heading above a group of cards or rows.
+    SectionTitle,
+    /// Title inside a grouped card (Settings, Home tiles).
+    CardTitle,
+    /// Secondary line inside a card.
+    CardSubtitle,
+    /// Small tracked uppercase label subordinate to a heading.
+    Overline,
     LyricCurrent,
     LyricOther,
 }
@@ -81,6 +93,10 @@ pub fn type_size(role: TypeRole) -> f32 {
         TypeRole::RowTitle => TYPE_13,
         TypeRole::RowSubtitle => TYPE_11,
         TypeRole::PageTitle => TYPE_28,
+        TypeRole::SectionTitle => TYPE_17,
+        TypeRole::CardTitle => TYPE_15,
+        TypeRole::CardSubtitle => TYPE_11,
+        TypeRole::Overline => TYPE_11,
         TypeRole::LyricCurrent => TYPE_34,
         TypeRole::LyricOther => TYPE_17,
     }
@@ -146,10 +162,41 @@ fn rgb(r: u8, g: u8, b: u8) -> Color {
     Color::hex(((r as u32) << 16) | ((g as u32) << 8) | b as u32)
 }
 
+/// WCAG relative luminance of an sRGB color (components are sRGB here).
+pub fn rel_luminance(c: Color) -> f32 {
+    let lin = |v: f32| {
+        if v <= 0.03928 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * lin(c.r) + 0.7152 * lin(c.g) + 0.0722 * lin(c.b)
+}
+
+/// WCAG contrast ratio between two opaque colors (1..21).
+pub fn contrast_ratio(a: Color, b: Color) -> f32 {
+    let (la, lb) = (rel_luminance(a), rel_luminance(b));
+    let (hi, lo) = if la > lb { (la, lb) } else { (lb, la) };
+    (hi + 0.05) / (lo + 0.05)
+}
+
+/// The text/icon color that reads best on `bg`: black or white, whichever
+/// has more contrast (the crossover is at relative luminance ~0.179).
+fn on_color(bg: Color) -> Color {
+    if rel_luminance(bg) > 0.179 {
+        Color::BLACK
+    } else {
+        Color::WHITE
+    }
+}
+
 /// Role-based palette for one appearance.
 #[derive(Clone, Copy, Debug)]
 pub struct Palette {
     pub dark: bool,
+    /// True for the flat Calm system (CALMDESIGN.md).
+    pub calm: bool,
     pub accent: Color,
     pub accent_soft: Color,
     pub text_primary: Color,
@@ -171,6 +218,7 @@ impl Palette {
         if dark {
             Self {
                 dark,
+                calm: false,
                 accent,
                 accent_soft: accent.alpha(0.18),
                 text_primary: Color::gray(0.97),
@@ -183,12 +231,13 @@ impl Palette {
                 surface_raised: Color::gray(0.16),
                 danger: rgb(0xF0, 0x5A, 0x5F),
                 success: rgb(0x46, 0xC2, 0x80),
-                on_accent: Color::WHITE,
+                on_accent: on_color(accent),
                 scrim: Color::BLACK.alpha(0.55),
             }
         } else {
             Self {
                 dark,
+                calm: false,
                 accent,
                 accent_soft: accent.alpha(0.10),
                 text_primary: Color::gray(0.10),
@@ -201,8 +250,53 @@ impl Palette {
                 surface_raised: Color::WHITE,
                 danger: rgb(0xC0, 0x2A, 0x30),
                 success: rgb(0x1E, 0x7D, 0x4A),
-                on_accent: Color::WHITE,
+                on_accent: on_color(accent),
                 scrim: Color::BLACK.alpha(0.35),
+            }
+        }
+    }
+
+    /// The flat Calm system (CALMDESIGN.md): warm neutrals, one sage
+    /// accent, hairline separators, no glass. Colors are the document's
+    /// tokens, not user accent presets.
+    pub fn calm(dark: bool) -> Self {
+        if dark {
+            Self {
+                dark,
+                calm: true,
+                accent: Color::hex(0x7B_A896),
+                accent_soft: Color::hex(0x1F_2E28),
+                text_primary: Color::hex(0xEC_EAE4),
+                text_secondary: Color::hex(0xA8_B0AA),
+                text_tertiary: Color::hex(0x8C_948E),
+                separator: Color::hex(0x2A_302C),
+                hover: Color::hex(0x23_2825),
+                pressed: Color::hex(0x2A_302C),
+                surface: Color::hex(0x14_1715),
+                surface_raised: Color::hex(0x1B_1F1D),
+                danger: Color::hex(0xE3_948D),
+                success: Color::hex(0x7E_C4A2),
+                on_accent: Color::hex(0x11_1614),
+                scrim: Color::BLACK.alpha(0.45),
+            }
+        } else {
+            Self {
+                dark,
+                calm: true,
+                accent: Color::hex(0x3D_6B5E),
+                accent_soft: Color::hex(0xE7_EFEA),
+                text_primary: Color::hex(0x1F_2421),
+                text_secondary: Color::hex(0x59_615C),
+                text_tertiary: Color::hex(0x63_6A65),
+                separator: Color::hex(0xE3_E0D8),
+                hover: Color::hex(0xF0_EEE9),
+                pressed: Color::hex(0xE7_E4DD),
+                surface: Color::hex(0xF8_F7F4),
+                surface_raised: Color::hex(0xFF_FFFF),
+                danger: Color::hex(0x9E_3B33),
+                success: Color::hex(0x2F_6B4F),
+                on_accent: Color::WHITE,
+                scrim: Color::BLACK.alpha(0.32),
             }
         }
     }
@@ -287,11 +381,37 @@ pub fn extract_accent_from_rgba(rgba: &[u8]) -> Option<(u8, u8, u8)> {
 /// Configure the framework theme from settings (called every frame; cheap).
 pub fn apply(ctx: &mut Context, a: &Appearance, os_dark: bool, adaptive: Option<(u8, u8, u8)>) {
     let dark = is_dark(a.theme, os_dark);
+    let calm = a.style == UiStyle::Calm;
+    let accent = if calm {
+        Palette::calm(dark).accent
+    } else {
+        accent_color(a, adaptive)
+    };
     ctx.theme.dark = dark;
-    ctx.theme.accent = accent_color(a, adaptive);
-    set_accent(ctx.theme.accent);
+    ctx.theme.accent = accent;
+    set_accent(accent);
     ctx.theme.reduce_motion = a.reduce_motion;
-    ctx.theme.reduce_transparency = a.reduce_transparency;
+    // Calm is glassless by definition (CALMDESIGN: flat tonal surfaces).
+    ctx.theme.reduce_transparency = a.reduce_transparency || calm;
+    // Every framework material flattens too (menus, tooltips, toasts,
+    // sliders, panels). Switching back restores the Liquid Glass presets.
+    if calm {
+        let flat = flat_material(Palette::calm(dark).surface_raised);
+        ctx.theme.regular = flat;
+        ctx.theme.clear = flat;
+        ctx.theme.thick = flat;
+        ctx.theme.lens = flat;
+        ctx.theme.blob = flat;
+        ctx.theme.blob_labels = flat;
+    } else {
+        let d = rust_glass::Theme::default();
+        ctx.theme.regular = d.regular;
+        ctx.theme.clear = d.clear;
+        ctx.theme.thick = d.thick;
+        ctx.theme.lens = d.lens;
+        ctx.theme.blob = d.blob;
+        ctx.theme.blob_labels = d.blob_labels;
+    }
     let scale = a.ui_scale as f32 / 100.0;
     ctx.theme.title_size = TYPE_28 * scale;
     ctx.theme.body_size = TYPE_13 * scale;
@@ -301,16 +421,140 @@ pub fn apply(ctx: &mut Context, a: &Appearance, os_dark: bool, adaptive: Option<
 
 /// The palette for the current frame.
 pub fn palette(a: &Appearance, os_dark: bool, adaptive: Option<(u8, u8, u8)>) -> Palette {
-    Palette::new(is_dark(a.theme, os_dark), accent_color(a, adaptive))
+    let dark = is_dark(a.theme, os_dark);
+    if a.style == UiStyle::Calm {
+        Palette::calm(dark)
+    } else {
+        Palette::new(dark, accent_color(a, adaptive))
+    }
 }
 
-/// App background gradient for the current theme.
+/// Panel material for a style: the glass preset, or a flat opaque sheet in
+/// Calm (no blur, refraction, rim or shadow; just the surface color).
+pub fn panel_material(style: UiStyle, pal: &Palette) -> Material {
+    match style {
+        UiStyle::LiquidGlass => Material::THICK,
+        UiStyle::Calm => flat_material(pal.surface_raised),
+    }
+}
+
+/// An optically flat, opaque material: only the tint remains.
+fn flat_material(tint: Color) -> Material {
+    let mut m = Material::REGULAR;
+    m.refraction = 0.0;
+    m.depth = 0.0;
+    m.outer_refraction = 0.0;
+    m.outer_depth = 0.0;
+    m.pinch = 0.0;
+    m.pinch_width = 0.0;
+    m.sideways = 0.0;
+    m.dispersion = 0.0;
+    m.corner_dispersion = 0.0;
+    m.blur = 0.0;
+    m.magnify = 1.0;
+    m.rim = 0.0;
+    m.rim_width = 0.0;
+    m.rim_base = 0.0;
+    m.dark_edge = 0.0;
+    m.light_spill = 0.0;
+    m.inner_glow = 0.0;
+    m.inner_shadow = 0.0;
+    m.shadow = 0.0;
+    m.shadow_radius = 0.0;
+    m.shadow_y = 0.0;
+    m.shadow_tint = 0.0;
+    m.tint = Some(tint);
+    m.tint_follow = 0.0;
+    m.glass_tint_response = 0.0;
+    m.liquidity = 0.0;
+    m
+}
+
+/// App background for the current theme.
 pub fn backdrop(p: &Palette) -> (Color, Color) {
+    if p.calm {
+        // Flat warm canvas: only a whisper of vertical shift.
+        return if p.dark {
+            (Color::hex(0x15_1816), Color::hex(0x12_1413))
+        } else {
+            (Color::hex(0xF9_F8F5), Color::hex(0xF3_F1EC))
+        };
+    }
     if p.dark {
         (Color::gray(0.12), Color::gray(0.06))
     } else {
         // Bright and nearly flat: the old 0.97->0.89 ramp read as a dark
         // cast over the content next to the bright sidebar.
         (Color::gray(0.97), Color::gray(0.935))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::settings::{AccentPreset, Appearance};
+
+    fn accents() -> Vec<Color> {
+        [
+            AccentPreset::Red,
+            AccentPreset::Orange,
+            AccentPreset::Yellow,
+            AccentPreset::Green,
+            AccentPreset::Blue,
+            AccentPreset::Purple,
+            AccentPreset::Pink,
+            AccentPreset::Custom,
+        ]
+        .iter()
+        .map(|p| {
+            let a = Appearance {
+                accent: *p,
+                ..Default::default()
+            };
+            let (r, g, b) = a.accent_rgb();
+            rgb(r, g, b)
+        })
+        .collect()
+    }
+
+    /// Measured WCAG contrast (DEC-0007 asked for numbers, not eyeballing).
+    /// Thresholds: primary text AAA (7:1), secondary AA (4.5:1), tertiary and
+    /// accent/semantic colors the non-text/large-text floor (3:1), and
+    /// on_accent AA against its accent fill.
+    #[test]
+    fn contrast_meets_wcag() {
+        fn check(p: &Palette) {
+            for bg in [p.surface, p.surface_raised] {
+                for (name, fg, min) in [
+                    ("text_primary", p.text_primary, 7.0),
+                    ("text_secondary", p.text_secondary, 4.5),
+                    ("text_tertiary", p.text_tertiary, 3.0),
+                    ("accent", p.accent, 3.0),
+                    ("danger", p.danger, 3.0),
+                    ("success", p.success, 3.0),
+                ] {
+                    let r = contrast_ratio(fg, bg);
+                    assert!(
+                        r >= min,
+                        "{name} on {} (dark={}) = {r:.2} < {min}",
+                        bg.to_hex(),
+                        p.dark
+                    );
+                }
+            }
+            let r = contrast_ratio(p.on_accent, p.accent);
+            assert!(
+                r >= 4.5,
+                "on_accent on accent {:?} = {r:.2} < 4.5",
+                p.accent
+            );
+        }
+        for dark in [false, true] {
+            for accent in accents() {
+                check(&Palette::new(dark, accent));
+            }
+            // Calm has its own fixed palette; it must meet the same floors.
+            check(&Palette::calm(dark));
+        }
     }
 }

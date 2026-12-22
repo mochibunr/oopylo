@@ -83,7 +83,7 @@ impl MediaIntegration {
                 self.rx = Some(rx);
             }
             Err(e) => {
-                if std::env::var_os("OOPLYLO_DEBUG_LAYOUT").is_some() {
+                if std::env::var_os("OOPYLO_DEBUG_LAYOUT").is_some() {
                     eprintln!("DEBUG media controls unavailable: {e}");
                 }
             }

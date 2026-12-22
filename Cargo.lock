@@ -2589,6 +2589,7 @@ dependencies = [
  "raw-window-handle",
  "reqwest",
  "rodio",
+ "roxmltree",
  "rust-glass",
  "serde",
  "serde_json",

@@ -15,6 +15,52 @@ fn rng_seed() -> u64 {
 }
 
 impl OopyloApp {
+    /// Row kind of the current page's main track list (None when the page
+    /// has no keyboard-navigable list: Queue, Now Playing, Lyrics,
+    /// Settings).
+    pub(crate) fn row_kind_for_folder(&self) -> Option<RowKind> {
+        Some(match self.folder {
+            // Home is a card grid with its own focus (home_focus), not a list.
+            crate::F_SEARCH => RowKind::Search,
+            // Queue rows (also the Now Playing "Up next" list, which applies
+            // its outcome as RowKind::Queue) are keyboard navigable.
+            crate::F_QUEUE | crate::F_NOWPLAYING => RowKind::Queue,
+            crate::F_FAVORITES => RowKind::Favorites,
+            crate::F_HISTORY => RowKind::History,
+            crate::F_DOWNLOADS => RowKind::Downloads,
+            crate::F_ALBUM => RowKind::Album,
+            crate::F_ARTIST => RowKind::ArtistTop,
+            f if (crate::F_PLAYLIST_BASE..crate::F_ALBUM).contains(&f) => RowKind::Playlist,
+            _ => return None,
+        })
+    }
+
+    /// Number of rows in the current page's main track list (Favorites and
+    /// History use their filtered count via `list_focus_map`).
+    pub(crate) fn current_list_len(&self) -> usize {
+        match self.folder {
+            crate::F_HOME => self.home_tracks.len(),
+            crate::F_SEARCH => self.results.len(),
+            crate::F_QUEUE | crate::F_NOWPLAYING => self.library.queue.len(),
+            crate::F_FAVORITES => self.list_focus_map.len(),
+            crate::F_HISTORY => self.list_focus_map.len(),
+            crate::F_DOWNLOADS => self.library.downloads.len(),
+            crate::F_ALBUM => self
+                .album_page
+                .as_ref()
+                .map(|p| p.tracks.len())
+                .unwrap_or(0),
+            crate::F_ARTIST => self.artist_page.as_ref().map(|p| p.top.len()).unwrap_or(0),
+            f if (crate::F_PLAYLIST_BASE..crate::F_ALBUM).contains(&f) => self
+                .library
+                .playlists
+                .get(f - crate::F_PLAYLIST_BASE)
+                .map(|p| p.tracks.len())
+                .unwrap_or(0),
+            _ => 0,
+        }
+    }
+
     pub(crate) fn toggle_shuffle(&mut self) {
         self.library.shuffle = !self.library.shuffle;
         self.save_library();
@@ -66,6 +112,7 @@ impl OopyloApp {
             .as_ref()
             .map(|c| c.video_id != track.video_id)
             .unwrap_or(true)
+            && !self.audio.is_crossfading()
         {
             self.audio.release();
         }
@@ -76,14 +123,16 @@ impl OopyloApp {
         self.repeat_guard_id = None;
         self.recovery.reset();
         self.recovery_due = None;
+        self.track_tried_download = false;
         self.healthy_from = None;
+        self.skip_reset_at = None;
         self.resume.clear();
         self.transport.apply(TransportEvent::Reset);
         self.transport.apply(TransportEvent::LoadRequested);
         self.loading = true;
         self.seek_secs = 0.0;
         self.audio.stop();
-        self.status = format!("Loading {}...", track.title);
+        self.status = format!("Loading {}…", track.title);
         // Downloaded tracks play from disk (works offline); lyrics come
         // from the saved .lrc sidecar. Everything else goes to the network.
         // The sidecar loads FIRST: the successful file load below returns
@@ -107,7 +156,7 @@ impl OopyloApp {
                         self.on_source_ready();
                         return;
                     }
-                    Err(e) => self.status = format!("Download unreadable ({e}); streaming..."),
+                    Err(e) => self.status = format!("Download unreadable ({e}); streaming…"),
                 }
             }
         }
@@ -117,9 +166,9 @@ impl OopyloApp {
             .send(crate::provider::Command::OpenStream(track))
             .is_err()
         {
-            self.loading = false;
-            self.transport.state = Transport::Idle;
-            self.status = "Provider unavailable".to_string();
+            // Dead provider channel: count this track as failed and advance
+            // (bounded by the skip cap, so a dead provider still stops).
+            self.skip_failed_track("provider unavailable");
             return;
         }
         // Warm the next queue track's stream URL while this one plays:
@@ -140,6 +189,10 @@ impl OopyloApp {
     /// a normal start.
     pub(crate) fn on_source_ready(&mut self) {
         self.loading = false;
+        // The auto-skip guard resets only after >= 2 s of healthy playback
+        // past the resume/start position (checked in `update`), so a track
+        // that loads then dies immediately still counts toward the cap.
+        self.skip_reset_at = Some(self.resume.peek().unwrap_or(Duration::ZERO));
         self.transport.apply(TransportEvent::SourceReady);
         // Session restore: stay paused at the saved position.
         if let Some(pos) = self.restore_paused.take() {
@@ -188,11 +241,12 @@ impl OopyloApp {
     /// Streaming failed (decode error or provider error): capture where we
     /// are and fall back to the whole-file download, resuming afterwards.
     pub(crate) fn begin_stream_fallback(&mut self, reason: &str) {
+        self.track_tried_download = true;
         let pos = self.audio.position();
         self.resume.capture(pos);
         self.transport.apply(TransportEvent::ReconnectStarted);
         self.loading = true;
-        self.status = format!("{reason}; downloading...");
+        self.status = format!("{reason}; downloading…");
         logging::audio_always(format!(
             "stream fallback at {:.1}s: {reason}",
             pos.as_secs_f64()
@@ -204,11 +258,143 @@ impl OopyloApp {
                 .send(crate::provider::Command::LoadDownload(cur))
                 .is_err()
             {
-                self.loading = false;
-                self.transport.state = Transport::Failed;
-                self.status = "Provider unavailable".to_string();
+                self.skip_failed_track("provider unavailable during download");
             }
         }
+    }
+
+    /// Clear the auto-skip loop guard. Called on manual plays and Retry:
+    /// the user chose this track, so a fresh failure budget applies.
+    pub(crate) fn reset_skip_guard(&mut self) {
+        self.consecutive_failures = 0;
+        self.failed_skip_ids.clear();
+        self.skip_reset_at = None;
+    }
+
+    /// True when playback stopped on a failed track and Retry should show:
+    /// one condition shared by the floating bar, the rail player, and the
+    /// bar-height reservation in main.rs.
+    pub(crate) fn show_retry(&self) -> bool {
+        matches!(self.transport.state, Transport::Idle | Transport::Failed)
+            && self.failed_track.is_some()
+    }
+
+    /// Retry the failed track at the position where it stopped. Shared by
+    /// the floating bar and the vertical rail player.
+    pub(crate) fn retry_failed_track(&mut self) {
+        if let Some(track) = self.failed_track.clone() {
+            self.reset_skip_guard();
+            self.failed_track = None;
+            let pos = self.resume.peek().unwrap_or_else(|| self.audio.position());
+            self.start_track(track, true);
+            // Resume where it failed (start_track clears resume first).
+            if pos > Duration::ZERO {
+                self.resume.capture(pos);
+            }
+        }
+    }
+
+    /// An explicit pick abandons the heard-history cursor and the stale
+    /// shuffle bag: Next must continue from the picked row in queue order,
+    /// not resume an older walk (the "picking a song resets the queue"
+    /// report).
+    pub(crate) fn anchor_to_selection(&mut self) {
+        self.stack_cursor = None;
+        self.invalidate_bag();
+    }
+
+    /// Drop the unplayed Smart Queue additions from the previous listening
+    /// cycle. A new explicit pick should give a different queue, not the old
+    /// radio tail with more songs piled on top.
+    pub(crate) fn refresh_smart_tail(&mut self) {
+        if self.smart_added.is_empty() {
+            return;
+        }
+        if let Some(pos) = self.queue_pos {
+            let mut i = self.library.queue.len();
+            while i > pos + 1 {
+                i -= 1;
+                if self.smart_added.contains(&self.library.queue[i].video_id) {
+                    self.library.queue.remove(i);
+                }
+            }
+            self.invalidate_bag();
+        }
+        self.smart_added.clear();
+    }
+
+    /// Skip the current unplayable track and advance to the next unfailed track
+    /// in the queue. Stops cleanly after `max_skips` consecutive failures so an
+    /// offline session never loops forever.
+    pub(crate) fn skip_failed_track(&mut self, reason: &str) {
+        self.skip_reset_at = None;
+        self.loading = false;
+        self.audio.release();
+        let failed_title = self
+            .current_track
+            .as_ref()
+            .map(|t| t.title.clone())
+            .unwrap_or_else(|| "Track".to_string());
+        if let Some(id) = self.current_id() {
+            self.failed_skip_ids.insert(id);
+        }
+        self.consecutive_failures += 1;
+        let max_skips = self.library.queue.len().clamp(1, 5);
+
+        let next_idx = if self.consecutive_failures < max_skips && !self.library.queue.is_empty() {
+            self.next_playable_index()
+        } else {
+            None
+        };
+
+        if let Some(idx) = next_idx {
+            logging::audio_always(format!(
+                "auto-skipping failed track '{failed_title}' ({reason}); attempt {}/{max_skips}",
+                self.consecutive_failures
+            ));
+            self.queue_pos = Some(idx);
+            let next_track = self.library.queue[idx].clone();
+            self.pending_toast = Some(format!("Skipped “{failed_title}” — playing next"));
+            self.start_track(next_track, true);
+        } else {
+            self.transport.apply(TransportEvent::Failed);
+            self.failed_track = self.current_track.clone();
+            // Keep the actual reason in view: "403 Forbidden" (the source
+            // rejected the stream) is not the same problem as being offline.
+            let short: String = reason.chars().take(70).collect();
+            self.status =
+                format!("Couldn’t play audio ({short}). Check your connection and press Retry.");
+            logging::audio_always(format!(
+                "auto-skip stopped after {} consecutive failures: {reason}",
+                self.consecutive_failures
+            ));
+        }
+    }
+
+    fn next_playable_index(&self) -> Option<usize> {
+        let len = self.library.queue.len();
+        if len == 0 {
+            return None;
+        }
+        let start = self.queue_pos.map(|p| p + 1).unwrap_or(0);
+        for offset in 0..len {
+            let idx = if self.library.repeat_all || self.library.shuffle {
+                (start + offset) % len
+            } else {
+                let i = start + offset;
+                if i >= len {
+                    break;
+                }
+                i
+            };
+            if !self
+                .failed_skip_ids
+                .contains(&self.library.queue[idx].video_id)
+            {
+                return Some(idx);
+            }
+        }
+        None
     }
 
     /// Reopen the output device after it disappeared. Keeps the position.
@@ -252,7 +438,11 @@ impl OopyloApp {
                     }
                     self.status = "Reconnected".to_string();
                 } else if self.transport.state == Transport::Playing
-                    && transport::should_buffer(ahead)
+                    && transport::should_pause_for_buffer(
+                        status == B::Complete,
+                        ahead,
+                        self.audio.buffer_remaining(),
+                    )
                 {
                     self.audio.pause();
                     self.transport.apply(TransportEvent::BufferLow);
@@ -274,6 +464,35 @@ impl OopyloApp {
         }
     }
 
+    /// Watchdog for a source stuck in Reconnecting/Buffering: the fetcher is
+    /// bounded, but the controller has no timeout on those waiting states, so
+    /// without this the UI can show "Reconnecting…" forever with no Retry.
+    /// No audio position progress for `STALL_SECS` counts as a dead stream and
+    /// enters the normal failure path (fallback, auto-skip, or a Retry state).
+    pub(crate) fn watch_stream_stall(&mut self, now: f64) {
+        const STALL_SECS: f64 = 15.0;
+        if !matches!(
+            self.transport.state,
+            Transport::Reconnecting | Transport::Buffering
+        ) {
+            self.stall_check = None;
+            return;
+        }
+        let pos = self.audio.position();
+        match self.stall_check {
+            Some((_, at)) if pos > at => self.stall_check = Some((now, pos)),
+            Some((since, _)) if now - since >= STALL_SECS => {
+                self.stall_check = None;
+                logging::audio_always(format!(
+                    "stream stalled for {STALL_SECS:.0} s without progress; recovering"
+                ));
+                self.skip_failed_track("stream stalled");
+            }
+            Some(_) => {}
+            None => self.stall_check = Some((now, pos)),
+        }
+    }
+
     /// Start a download (deduped while one is in flight or already on disk).
     pub(crate) fn download_track(&mut self, track: &TrackItem) {
         if self.library.is_downloaded(&track.video_id) {
@@ -284,11 +503,14 @@ impl OopyloApp {
             self.pending_toast = Some("Download already in progress".to_string());
             return;
         }
-        self.pending_toast = Some(format!("Downloading {}...", track.title));
+        self.pending_toast = Some(format!("Downloading {}…", track.title));
         let _ = self
             .provider
             .cmd
-            .send(crate::provider::Command::DownloadTrack(track.clone()));
+            .send(crate::provider::Command::DownloadTrack(
+                track.clone(),
+                self.settings.lyrics.providers.clone(),
+            ));
     }
 
     pub(crate) fn download_all(&mut self, tracks: &[TrackItem]) {
@@ -301,7 +523,10 @@ impl OopyloApp {
             if self
                 .provider
                 .cmd
-                .send(crate::provider::Command::DownloadTrack(t.clone()))
+                .send(crate::provider::Command::DownloadTrack(
+                    t.clone(),
+                    self.settings.lyrics.providers.clone(),
+                ))
                 .is_ok()
             {
                 started += 1;
@@ -312,7 +537,7 @@ impl OopyloApp {
         self.pending_toast = Some(if started == 0 {
             "Everything here is already downloaded".to_string()
         } else {
-            format!("Downloading {started} songs...")
+            format!("Downloading {started} songs…")
         });
     }
 
@@ -365,7 +590,33 @@ impl OopyloApp {
 
     /// Play a found track; append just that track to the queue if absent
     /// (queue_pos = its existing slot, or the new tail slot).
+    /// Play a playlist as the queue: the queue becomes exactly the
+    /// playlist's tracks in playlist order, with `start` as the current
+    /// position (`shuffle` also flips the shuffle setting on).
+    pub(crate) fn play_playlist(&mut self, index: usize, start: usize, shuffle: bool) {
+        let tracks = match self.library.playlists.get(index) {
+            Some(p) if !p.tracks.is_empty() => p.tracks.clone(),
+            _ => return,
+        };
+        // The playlist replaces the queue: the old Smart Queue tail is gone.
+        self.smart_added.clear();
+        self.library.queue = tracks;
+        let start = start.min(self.library.queue.len() - 1);
+        if shuffle {
+            self.library.shuffle = true;
+        }
+        self.queue_pos = Some(start);
+        self.reset_skip_guard();
+        self.anchor_to_selection();
+        let track = self.library.queue[start].clone();
+        self.start_track(track, true);
+        self.save_library();
+    }
+
     pub(crate) fn play_found_track(&mut self, track: TrackItem) {
+        self.refresh_smart_tail();
+        self.reset_skip_guard();
+        self.anchor_to_selection();
         match self.library.queue_index_of(&track.video_id) {
             Some(idx) => self.queue_pos = Some(idx),
             None => {
@@ -480,7 +731,7 @@ impl OopyloApp {
             Err(e) => {
                 self.transport.apply(TransportEvent::ReconnectStarted);
                 self.loading = true;
-                self.status = format!("Reload failed ({e}); downloading...");
+                self.status = format!("Reload failed ({e}); downloading…");
                 if self
                     .provider
                     .cmd
@@ -643,6 +894,9 @@ impl OopyloApp {
         self.seek_secs = 0.0;
         self.end_handled_id = None;
         self.failed_track = None;
+        // A (re)start may ask Smart Queue again: each replay of the same
+        // song requests a rotated batch instead of being blocked forever.
+        self.smart_queue_for_id = None;
         if let Some(t) = self.current_track.clone() {
             self.status = format!("Now playing: {}", t.title);
             if self.settings.system.toast_on_track_change {
@@ -696,10 +950,10 @@ impl OopyloApp {
         self.lyrics_for_id = Some(cur.video_id.clone());
         self.lyrics_data = None;
         self.lyrics_loading = true;
-        let _ = self
-            .provider
-            .cmd
-            .send(crate::provider::Command::Lyrics(cur));
+        let _ = self.provider.cmd.send(crate::provider::Command::Lyrics(
+            cur,
+            self.settings.lyrics.providers.clone(),
+        ));
     }
 
     /// Send a recovery retry once its backoff delay has elapsed.
@@ -721,9 +975,7 @@ impl OopyloApp {
             crate::provider::Command::OpenStream(cur)
         };
         if self.provider.cmd.send(cmd).is_err() {
-            self.loading = false;
-            self.transport.state = Transport::Failed;
-            self.status = "Provider unavailable".to_string();
+            self.skip_failed_track("provider unavailable on reconnect");
         }
     }
 
@@ -751,13 +1003,12 @@ impl OopyloApp {
             self.audio.release();
         }
         let id = self.current_id();
-        // A repeat reload that ends again with no audible progress stops
-        // here instead of reloading forever.
+        // A repeat reload that ends again with no audible progress skips to the
+        // next track instead of reloading forever.
         if let Some(guard) = &self.repeat_guard_id {
             if Some(guard) == id.as_ref() && pos < Duration::from_secs(2) {
                 self.repeat_guard_id = None;
-                self.transport.state = Transport::Failed;
-                self.status = "Repeat could not restart this track".to_string();
+                self.skip_failed_track("repeat could not restart");
                 return;
             }
             self.repeat_guard_id = None;
@@ -815,17 +1066,7 @@ impl OopyloApp {
             }
             EndAction::Stop => {
                 self.resume.capture(pos);
-                self.transport.apply(TransportEvent::Failed);
-                self.failed_track = self.current_track.clone();
-                self.status = if already {
-                    "Playback interrupted. Press Retry.".to_string()
-                } else {
-                    "Stream unavailable after 3 attempts. Press Retry.".to_string()
-                };
-                logging::audio_always(format!(
-                    "playback stopped at {:.1}s: {already} attempts exhausted",
-                    pos.as_secs_f64()
-                ));
+                self.skip_failed_track("stream unavailable after 3 attempts");
             }
         }
     }
@@ -834,6 +1075,7 @@ impl OopyloApp {
         let track: Option<TrackItem> = match kind {
             RowKind::Home => self.home_tracks.get(idx).cloned(),
             RowKind::Search => self.results.get(idx).cloned(),
+            RowKind::Local => self.local_matches.get(idx).cloned(),
             RowKind::Queue => self.library.queue.get(idx).cloned(),
             RowKind::Favorites => self.library.favorites.get(idx).cloned(),
             RowKind::History => self.library.history.get(idx).map(|h| h.track.clone()),
@@ -846,17 +1088,33 @@ impl OopyloApp {
                     .get(pi)
                     .and_then(|p| p.tracks.get(idx).cloned())
             }
+            RowKind::Album => self
+                .album_page
+                .as_ref()
+                .and_then(|a| a.tracks.get(idx).cloned()),
+            RowKind::ArtistTop => self
+                .artist_page
+                .as_ref()
+                .and_then(|a| a.top.get(idx).cloned()),
         };
         let Some(track) = track else { return };
         match action {
             RowAction::Play => match kind {
                 RowKind::Queue => {
+                    self.reset_skip_guard();
+                    self.anchor_to_selection();
                     self.queue_pos = Some(idx);
                     self.start_track(track, true);
                 }
                 RowKind::NowPlaying => {
                     // Clicking the Now playing row opens the full view.
                     self.folder = crate::F_NOWPLAYING;
+                }
+                RowKind::Playlist => {
+                    // Playing a playlist song makes the queue exactly that
+                    // playlist, positioned at the clicked song.
+                    let pi = self.folder.wrapping_sub(crate::F_PLAYLIST_BASE);
+                    self.play_playlist(pi, idx, false);
                 }
                 _ => self.play_found_track(track),
             },
@@ -936,6 +1194,16 @@ impl OopyloApp {
                 self.pending_undo = Some(undo);
                 self.invalidate_bag();
                 self.save_library();
+            }
+            RowAction::OpenAlbum(id) => {
+                self.open_album_page(&id);
+            }
+            RowAction::OpenArtist(id) => {
+                self.open_artist_page(&id);
+            }
+            RowAction::OtherVersions => {
+                self.sibling_picks = self.sibling_candidates(&track);
+                self.sibling_target = Some(track);
             }
             RowAction::DragPressed => {
                 if kind == RowKind::Queue
@@ -1098,5 +1366,144 @@ impl OopyloApp {
             },
         };
         self.media.publish(&state);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::OopyloApp;
+    use std::path::PathBuf;
+
+    fn track(id: &str) -> TrackItem {
+        TrackItem {
+            video_id: id.to_string(),
+            title: format!("Song {id}"),
+            artist: "Artist".to_string(),
+            album: None,
+            album_id: None,
+            artist_id: None,
+            duration: None,
+            duration_secs: Some(180),
+            artwork: None,
+        }
+    }
+
+    fn app_with_queue(name: &str, ids: &[&str]) -> OopyloApp {
+        let dir = std::env::temp_dir();
+        let lib: PathBuf = dir.join(format!("oopylo-skip-{name}-{}.json", std::process::id()));
+        let set: PathBuf = dir.join(format!(
+            "oopylo-skip-set-{name}-{}.json",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&lib);
+        let _ = std::fs::remove_file(&set);
+        let mut app = OopyloApp::with_paths(lib, set);
+        app.library.queue = ids.iter().map(|id| track(id)).collect();
+        app.current_track = Some(track(ids[0]));
+        app.queue_pos = Some(0);
+        app
+    }
+
+    #[test]
+    fn skip_failed_track_advances_and_caps_loop() {
+        let mut app = app_with_queue("cap", &["a", "b", "c"]);
+        app.skip_failed_track("test failure");
+        assert_eq!(app.current_id().as_deref(), Some("b"));
+        assert_eq!(app.consecutive_failures, 1);
+        assert!(app.failed_skip_ids.contains("a"));
+
+        app.skip_failed_track("test failure");
+        assert_eq!(app.current_id().as_deref(), Some("c"));
+        assert_eq!(app.consecutive_failures, 2);
+
+        // Third failure hits the cap (queue len 3): stop with Retry state.
+        app.skip_failed_track("test failure");
+        assert_eq!(app.consecutive_failures, 3);
+        assert_eq!(app.transport.state, Transport::Failed);
+        assert_eq!(
+            app.failed_track.as_ref().map(|t| t.video_id.as_str()),
+            Some("c")
+        );
+
+        // A manual play clears the guard (fresh budget for the Retry path).
+        app.play_found_track(track("a"));
+        assert_eq!(app.consecutive_failures, 0);
+        assert!(app.failed_skip_ids.is_empty());
+    }
+
+    #[test]
+    fn playing_from_a_playlist_queues_only_the_playlist() {
+        let mut app = app_with_queue("pl", &["old1", "old2"]);
+        app.library.playlists = vec![crate::library::Playlist {
+            name: "P".to_string(),
+            tracks: vec![track("p1"), track("p2"), track("p3")],
+        }];
+        app.play_playlist(0, 1, false);
+        let ids: Vec<&str> = app
+            .library
+            .queue
+            .iter()
+            .map(|t| t.video_id.as_str())
+            .collect();
+        assert_eq!(ids, ["p1", "p2", "p3"], "queue is exactly the playlist");
+        assert_eq!(app.queue_pos, Some(1), "starts at the clicked song");
+        assert_eq!(app.current_id().as_deref(), Some("p2"));
+        // An empty or missing playlist changes nothing.
+        app.play_playlist(9, 0, false);
+        assert_eq!(app.library.queue.len(), 3);
+    }
+
+    #[test]
+    fn picking_a_queue_row_keeps_the_queue_and_continues_it() {
+        let mut app = app_with_queue("pick", &["a", "b", "c", "d"]);
+        // Pretend the user had walked back through heard history.
+        app.play_stack = vec![track("a"), track("b")];
+        app.stack_cursor = Some(0);
+        app.apply_row_action(RowKind::Queue, 2, RowAction::Play);
+        let ids: Vec<&str> = app
+            .library
+            .queue
+            .iter()
+            .map(|t| t.video_id.as_str())
+            .collect();
+        assert_eq!(
+            ids,
+            ["a", "b", "c", "d"],
+            "picking a row never rewrites the queue"
+        );
+        assert_eq!(
+            app.queue_pos,
+            Some(2),
+            "the pick becomes the queue position"
+        );
+        assert_eq!(app.current_id().as_deref(), Some("c"));
+        assert_eq!(
+            app.stack_cursor, None,
+            "an explicit pick abandons the old heard-history walk"
+        );
+        app.next_track(true);
+        assert_eq!(
+            app.current_id().as_deref(),
+            Some("d"),
+            "Next continues after the picked row"
+        );
+    }
+
+    #[test]
+    fn skip_failed_track_never_loops_on_failed_ids() {
+        let mut app = app_with_queue("loop", &["a", "b"]);
+        app.library.repeat_all = true;
+        app.skip_failed_track("test failure");
+        assert_eq!(app.current_id().as_deref(), Some("b"));
+
+        // Every queue entry is now in the failed set: wrap-around must stop,
+        // not revisit "a".
+        app.skip_failed_track("test failure");
+        assert_eq!(app.transport.state, Transport::Failed);
+        assert_eq!(
+            app.failed_track.as_ref().map(|t| t.video_id.as_str()),
+            Some("b")
+        );
     }
 }
