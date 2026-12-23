@@ -322,14 +322,14 @@ pub(crate) fn bar_mode(bar_width: f32) -> BarMode {
     }
 }
 
-/// Bar width inside the content column: fills when narrow, floats at
-/// most 860pt when wide.
+/// Bar width: the whole content column (the reference player bar spans the
+/// window bottom edge to edge, with its internal content padded instead).
 pub(crate) fn player_bar_width(main_w: f32) -> f32 {
-    (main_w - 32.0).clamp(120.0, 860.0).min(main_w.max(120.0))
+    main_w.max(120.0)
 }
 
-pub(crate) fn player_bar_x(main_x: f32, main_w: f32, bar_w: f32) -> f32 {
-    main_x + ((main_w - bar_w) / 2.0).max(0.0)
+pub(crate) fn player_bar_x(main_x: f32, _main_w: f32, _bar_w: f32) -> f32 {
+    main_x
 }
 
 /// Width reserved for the right-hand actions in `mode`, counting the
@@ -355,13 +355,15 @@ pub(crate) fn left_wing(inner_w: f32, mode: BarMode) -> f32 {
     }
 }
 
-/// Transport group width at the bar's 28pt buttons / 34pt play / 2pt
-/// spacing: shuffle+prev+play+next+repeat, or prev+play+next.
+/// Transport group width at the bar's 30pt buttons / 40pt play / 4pt
+/// spacing: shuffle+prev+play+next+repeat (176), or prev+play+next (108).
+/// Must match what `transport_row` actually draws or Play drifts off
+/// center by half the difference.
 pub(crate) fn bar_transport_w(full: bool) -> f32 {
     if full {
-        154.0
+        176.0
     } else {
-        94.0
+        108.0
     }
 }
 
@@ -465,15 +467,13 @@ mod layout_tests {
     }
 
     #[test]
-    fn bar_width_caps_and_centers() {
-        // Fills a narrow column, floats at 860 max, always centered.
-        assert_eq!(player_bar_width(800.0), 768.0);
-        assert_eq!(player_bar_width(2000.0), 860.0);
-        assert_eq!(player_bar_width(600.0), 568.0);
-        let x = player_bar_x(300.0, 2000.0, player_bar_width(2000.0));
-        assert_eq!(x, 300.0 + (2000.0 - 860.0) / 2.0);
-        let x = player_bar_x(200.0, 800.0, player_bar_width(800.0));
-        assert_eq!(x, 200.0 + 16.0);
+    fn bar_spans_the_content_column() {
+        // Full column width at every size, flush with its left edge.
+        assert_eq!(player_bar_width(800.0), 800.0);
+        assert_eq!(player_bar_width(2000.0), 2000.0);
+        assert_eq!(player_bar_width(600.0), 600.0);
+        assert_eq!(player_bar_x(300.0, 2000.0, 2000.0), 300.0);
+        assert_eq!(player_bar_x(200.0, 800.0, 800.0), 200.0);
     }
 
     #[test]

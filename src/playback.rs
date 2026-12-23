@@ -124,6 +124,7 @@ impl OopyloApp {
         self.recovery.reset();
         self.recovery_due = None;
         self.track_tried_download = false;
+        self.buffering_episodes = 0;
         self.healthy_from = None;
         self.skip_reset_at = None;
         self.resume.clear();
@@ -446,8 +447,21 @@ impl OopyloApp {
                 {
                     self.audio.pause();
                     self.transport.apply(TransportEvent::BufferLow);
+                    self.buffering_episodes += 1;
+                    // A second stall in the same track means the stream
+                    // cannot keep up: stop oscillating and download the
+                    // rest once (it resumes at the captured position).
+                    // The first load may take as long as it needs.
+                    if transport::should_switch_to_download(
+                        self.buffering_episodes,
+                        self.track_tried_download,
+                    ) {
+                        self.begin_stream_fallback("Stream is too slow");
+                    }
                 } else if self.transport.state == Transport::Buffering
-                    && (transport::can_resume(ahead) || status == B::Complete)
+                    && (transport::can_resume(ahead)
+                        || status == B::Complete
+                        || self.audio.buffer_remaining().is_some_and(|r| ahead >= r))
                 {
                     let next = self.transport.apply(TransportEvent::BufferOk);
                     if next == Transport::Playing {
@@ -705,6 +719,44 @@ impl OopyloApp {
         };
         if let Err(e) = self.audio.seek(target) {
             self.status = e;
+        }
+    }
+
+    /// First press marks A, second marks B and loops, third clears.
+    pub(crate) fn cycle_ab_loop(&mut self) {
+        let Some(id) = self.current_id() else {
+            return;
+        };
+        let pos = self.audio.position().as_secs_f64();
+        let msg = match self.ab_loop.take() {
+            Some((old, a, None)) if old == id && pos > a + 1.0 => {
+                self.ab_loop = Some((old, a, Some(pos)));
+                "A-B loop on"
+            }
+            Some((old, _, Some(_))) if old == id => "A-B loop off",
+            _ => {
+                self.ab_loop = Some((id, pos, None));
+                "Loop start set: press A again at the end"
+            }
+        };
+        self.pending_toast = Some(msg.to_string());
+    }
+
+    /// Jump back to A when playback passes B; drop the loop on track change.
+    pub(crate) fn tick_ab_loop(&mut self) {
+        let Some((id, a, b)) = self.ab_loop.clone() else {
+            return;
+        };
+        if self.current_id().as_deref() != Some(id.as_str()) {
+            self.ab_loop = None;
+        } else if let Some(b) = b {
+            if self.transport.state == Transport::Playing
+                && self.audio.position().as_secs_f64() >= b
+            {
+                if let Err(e) = self.audio.seek(Duration::from_secs_f64(a)) {
+                    self.status = e;
+                }
+            }
         }
     }
 

@@ -112,6 +112,22 @@ pub(crate) fn search_response_is_current(seq: u64, latest_seq: u64) -> bool {
     seq == latest_seq
 }
 
+/// Cached per-frame id snapshots: favorites, playlist names, downloaded ids.
+type IdSnapshots = (
+    std::rc::Rc<HashSet<String>>,
+    std::rc::Rc<Vec<String>>,
+    std::rc::Rc<HashSet<String>>,
+);
+
+/// FNV-1a over bytes: cheap fingerprints for the per-frame caches.
+fn fnv1a(mut h: u64, bytes: &[u8]) -> u64 {
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
 /// Search results category on the Search page.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) enum SearchCat {
@@ -215,6 +231,10 @@ struct OopyloApp {
     recovery_use_download: bool,
     /// True once the current track has attempted the whole-file download fallback.
     track_tried_download: bool,
+    /// Mid-song stall count for the current track: after the second one
+    /// the stream is clearly too slow and playback switches to the
+    /// whole-file download instead of oscillating buffer/pause.
+    buffering_episodes: u32,
     /// Auto-skip loop guard: consecutive failed tracks & their video IDs.
     /// Cleared only after >= 2 s of healthy playback past `skip_reset_at`,
     /// or by a manual play/Retry (see `reset_skip_guard`).
@@ -277,11 +297,31 @@ struct OopyloApp {
     home_related_requested: HashSet<String>,
     /// Reshuffle nonce mixed into the day seed.
     home_seed_nonce: u64,
+    /// Country charts for the "Popular in <region>" shelf (empty until
+    /// the provider answers).
+    home_country: Vec<TrackItem>,
+    /// YouTube Music Home feed (what Echo's Home shows): mixed shelves.
+    home_feed: Vec<crate::provider::HomeShelf>,
+    /// Continuation token for "Show more", and the request state.
+    home_feed_token: Option<String>,
+    home_feed_loading: bool,
+    home_feed_error: Option<String>,
+    home_feed_requested: bool,
+    /// The charts were requested this session (one request is enough:
+    /// the region only changes through Settings + restart of the session).
+    country_requested: bool,
     /// Query of the in-flight search (keys the result cache on completion).
     pending_query: Option<String>,
-    /// Last completed search: re-submitting it shows results instantly
-    /// while the fresh request runs.
-    last_search: Option<(String, Vec<TrackItem>)>,
+    /// Recent completed searches, newest first (max 8): re-submitting a
+    /// query - including one you just backspaced into - shows its results
+    /// instantly while the fresh request runs.
+    search_cache: Vec<(String, Vec<TrackItem>)>,
+    /// Per-frame id snapshots (favorites, playlist names, downloaded ids),
+    /// rebuilt only when the library fingerprint changes.
+    ids_cache: Option<(u64, IdSnapshots)>,
+    /// Fingerprint of the artwork sources at the last scan: an unchanged
+    /// page does no per-frame id collection at all.
+    art_scan_fp: u64,
     /// Search category: Songs rows, Albums cards, or Artists cards.
     search_cat: SearchCat,
     album_results: Vec<crate::track::AlbumRef>,
@@ -342,6 +382,8 @@ struct OopyloApp {
     automix_pending_fade_in: bool,
     automix_fade_in_at: Option<f64>,
     automix_prefetched_id: Option<String>,
+    /// A-B loop: (track id, start secs, end secs once set).
+    ab_loop: Option<(String, f64, Option<f64>)>,
     /// Last track ID for which Smart Queue requested related songs (cleared
     /// on every playback start so a replay requests a fresh, rotated batch).
     /// Per-seed memory of tracks Smart Queue already handed to the queue,
@@ -452,6 +494,7 @@ impl OopyloApp {
             .download_folder
             .clone()
             .unwrap_or_else(downloads_dir);
+        let region = settings.system.region.clone();
         let audio = AudioEngine::new(device.as_deref());
         audio.set_dsp(&settings.audio);
         Self {
@@ -499,6 +542,7 @@ impl OopyloApp {
             recovery_due: None,
             recovery_use_download: false,
             track_tried_download: false,
+            buffering_episodes: 0,
             consecutive_failures: 0,
             failed_skip_ids: HashSet::new(),
             skip_reset_at: None,
@@ -506,7 +550,7 @@ impl OopyloApp {
             stall_check: None,
             repeat_guard_id: None,
             audio,
-            provider: provider::spawn(cache_dir(), dl_dir.clone()),
+            provider: provider::spawn(cache_dir(), dl_dir.clone(), region),
             downloads_dir: dl_dir,
             artwork: HashMap::new(),
             artwork_requested: HashSet::new(),
@@ -536,11 +580,20 @@ impl OopyloApp {
             focus_centers: Vec::new(),
             home_key: None,
             home_related: Vec::new(),
+            home_country: Vec::new(),
+            country_requested: false,
+            home_feed: Vec::new(),
+            home_feed_token: None,
+            home_feed_loading: false,
+            home_feed_error: None,
+            home_feed_requested: false,
             home_because: Vec::new(),
             home_related_requested: HashSet::new(),
             home_seed_nonce: 0,
             pending_query: None,
-            last_search: None,
+            search_cache: Vec::new(),
+            ids_cache: None,
+            art_scan_fp: 0,
             search_cat: SearchCat::default(),
             album_results: Vec::new(),
             artist_results: Vec::new(),
@@ -578,6 +631,7 @@ impl OopyloApp {
             automix_pending_fade_in: false,
             automix_fade_in_at: None,
             automix_prefetched_id: None,
+            ab_loop: None,
             smart_queue_for_id: None,
             smart_added: HashSet::new(),
             smart_queue_round: 0,
@@ -738,7 +792,7 @@ impl OopyloApp {
     }
 
     /// Open the album page for a browse id (row menu / album cards).
-    fn open_album_page(&mut self, browse_id: &str) {
+    pub(crate) fn open_album_page(&mut self, browse_id: &str) {
         self.browse_from = self.folder;
         self.folder = F_ALBUM;
         self.album_page = Some(AlbumPage {
@@ -756,7 +810,7 @@ impl OopyloApp {
     }
 
     /// Open the artist page for an artist id.
-    fn open_artist_page(&mut self, artist_id: &str) {
+    pub(crate) fn open_artist_page(&mut self, artist_id: &str) {
         self.browse_from = self.folder;
         self.folder = F_ARTIST;
         self.artist_page = Some(ArtistPage {
@@ -818,12 +872,11 @@ impl OopyloApp {
             self.library.push_recent_search(&q);
             self.save_library();
         }
-        // Same query as last time: show its results immediately instead of
-        // an empty page while the network request runs.
-        if let Some((last_q, cached)) = &self.last_search {
-            if last_q == &q {
-                self.results = cached.clone();
-            }
+        // A query seen recently (even just backspaced into): show its
+        // results immediately instead of an empty page while the network
+        // request runs.
+        if let Some((_, cached)) = self.search_cache.iter().find(|(cq, _)| cq == &q) {
+            self.results = cached.clone();
         }
         self.pending_query = Some(q.clone());
         self.search_loading = true;
@@ -840,6 +893,58 @@ impl OopyloApp {
             self.search_loading = self.search_in_flight > 0;
             self.status = "Provider unavailable — try again.".to_string();
         }
+    }
+
+    /// Per-frame id snapshots (favorite ids, playlist names, downloaded
+    /// ids), rebuilt only when a cheap library fingerprint changes.
+    fn library_snapshots(&mut self) -> IdSnapshots {
+        let mut fp = 0xcbf2_9ce4_8422_2325u64;
+        for n in [
+            self.library.favorites.len(),
+            self.library.downloads.len(),
+            self.library.playlists.len(),
+        ] {
+            fp = fnv1a(fp, &(n as u64).to_le_bytes());
+        }
+        for p in &self.library.playlists {
+            fp = fnv1a(fp, p.name.as_bytes());
+        }
+        if let Some(t) = self.library.favorites.last() {
+            fp = fnv1a(fp, t.video_id.as_bytes());
+        }
+        if let Some(d) = self.library.downloads.last() {
+            fp = fnv1a(fp, d.track.video_id.as_bytes());
+        }
+        if self.ids_cache.as_ref().map(|c| c.0) != Some(fp) {
+            let fav = std::rc::Rc::new(
+                self.library
+                    .favorites
+                    .iter()
+                    .map(|t| t.video_id.clone())
+                    .collect(),
+            );
+            let names = std::rc::Rc::new(
+                self.library
+                    .playlists
+                    .iter()
+                    .map(|p| p.name.clone())
+                    .collect(),
+            );
+            let dl = std::rc::Rc::new(
+                self.library
+                    .downloads
+                    .iter()
+                    .map(|r| r.video_id().to_string())
+                    .collect(),
+            );
+            self.ids_cache = Some((fp, (fav, names, dl)));
+        }
+        let (fav, names, dl) = &self.ids_cache.as_ref().unwrap().1;
+        (
+            std::rc::Rc::clone(fav),
+            std::rc::Rc::clone(names),
+            std::rc::Rc::clone(dl),
+        )
     }
 
     fn track_by_id(&self, video_id: &str) -> Option<TrackItem> {
@@ -894,11 +999,49 @@ impl OopyloApp {
     }
 
     fn ensure_artwork(&mut self) {
+        // Fingerprint the sources first: on an unchanged page this is a
+        // few length reads instead of collecting every visible id (with a
+        // String clone each) every frame. A failure event resets the
+        // fingerprint so the one retry still happens.
+        let mut fp = 0xcbf2_9ce4_8422_2325u64;
+        for n in [
+            self.results.len(),
+            self.library.queue.len(),
+            self.library.favorites.len(),
+            self.home_tracks.len(),
+            self.home_country.len(),
+            self.home_because.len(),
+            self.home_related.len(),
+            self.local_matches.len(),
+            self.library.history.len(),
+            self.library.playlists.len(),
+            self.library.downloads.len(),
+            self.album_page
+                .as_ref()
+                .map(|p| p.tracks.len())
+                .unwrap_or(0),
+            self.artist_page.as_ref().map(|p| p.top.len()).unwrap_or(0),
+        ] {
+            fp = fnv1a(fp, &(n as u64).to_le_bytes());
+        }
+        if let Some(t) = &self.current_track {
+            fp = fnv1a(fp, t.video_id.as_bytes());
+        }
+        if let Some((_, tracks)) = &self.related_cache {
+            fp = fnv1a(fp, &(tracks.len() as u64).to_le_bytes());
+        }
+        for shelf in &self.home_feed {
+            fp = fnv1a(fp, &(shelf.items.len() as u64).to_le_bytes());
+        }
+        if fp == self.art_scan_fp && self.art_pending == 0 {
+            return;
+        }
+        self.art_scan_fp = fp;
         // Every visible entry is a candidate: the provider synthesizes a
         // thumbnail URL from the video id when the source gave none
         // (radio/related items used to stay placeholder icons). Ids are
         // cheap strings; TrackItems are cloned only for the ids actually
-        // requested. Runs every frame.
+        // requested.
         let mut ids: Vec<String> = Vec::new();
         let mut add = |list: &[TrackItem]| {
             for t in list {
@@ -909,6 +1052,7 @@ impl OopyloApp {
         add(&self.library.queue);
         add(&self.library.favorites);
         add(&self.home_tracks);
+        add(&self.home_country);
         for (_, tracks) in &self.home_because {
             add(tracks);
         }
@@ -948,6 +1092,32 @@ impl OopyloApp {
                     self.art_pending += 1;
                     let _ = self.provider.cmd.send(Command::Artwork(t));
                 }
+            }
+        }
+        // Home-feed cards (songs, albums, artists, playlists): their art is
+        // keyed by the card's own art key and fetched straight from the
+        // card thumbnail (no TrackItem in the library knows these ids).
+        for shelf in &self.home_feed {
+            for item in &shelf.items {
+                let Some(url) = item.thumbnail() else {
+                    continue;
+                };
+                let key = item.art_key().to_string();
+                if self.artwork.contains_key(&key) || !self.artwork_requested.insert(key.clone()) {
+                    continue;
+                }
+                self.art_pending += 1;
+                let _ = self.provider.cmd.send(Command::Artwork(TrackItem {
+                    video_id: key,
+                    title: String::new(),
+                    artist: String::new(),
+                    album: None,
+                    album_id: None,
+                    artist_id: None,
+                    duration: None,
+                    duration_secs: None,
+                    artwork: Some(url.to_string()),
+                }));
             }
         }
         // High-res art for the one big view (Now Playing / lyrics art).
@@ -1263,6 +1433,7 @@ impl App for OopyloApp {
         }
         self.handle_device_errors();
         self.monitor_stream();
+        self.tick_ab_loop();
         self.check_ended(ctx.time);
         self.watch_stream_stall(ctx.time);
         self.flush_recovery_retry(ctx.time);
@@ -1312,15 +1483,15 @@ impl App for OopyloApp {
         // scale 1.25 -> screen 1100x720; maximized -> 1536x792.8).
         // All rectangle math lives in `layout::compute_layout` (pure,
         // unit-tested); this block only drives the springs that feed it.
-        // The player is a centered floating bar in the content column:
-        // one row, 62pt tall, at most 860pt wide, floating 12pt above
-        // the bottom, with the seek scrub hugging its top edge. It
-        // grows by 28pt while Retry shows so the failure row never
-        // clips (DEC-0016 recovery path). No toolbar: page titles are
-        // content headers; only the player floats at the bottom.
+        // The player spans the content column: two rows (track chip +
+        // transport + actions, then times + seek), 86pt tall, floating
+        // 12pt above the bottom. It grows by 28pt while Retry shows so
+        // the failure row never clips (DEC-0016 recovery path). No
+        // toolbar: page titles are content headers; only the player
+        // floats at the bottom.
         let player_h = ctx.animate(
             Id::new("player-h"),
-            if self.show_retry() { 90.0 } else { 62.0 },
+            if self.show_retry() { 114.0 } else { 86.0 },
             Tuning::SMOOTH,
         );
         // Immersive lyrics (F on the Lyrics page): sidebar and player slide
@@ -1464,7 +1635,7 @@ impl App for OopyloApp {
                     // first so nothing bright shows through, full-strength
                     // dimming last.
                     let bleed = screen.expand(96.0);
-                    let blur = if self.settings.appearance.style == crate::settings::UiStyle::Calm {
+                    let blur = if self.settings.appearance.style.is_flat() {
                         // Calm: no blur effect, just the dimmed art.
                         0.0
                     } else {
@@ -1657,7 +1828,9 @@ impl App for OopyloApp {
             // before the debounced remote request fires.
             self.local_matches = self.library.local_matches(&self.query);
             if self.search_focused && self.query.trim().len() >= 2 {
-                self.live_search_due = Some(ctx.time + 0.22);
+                // 160 ms: the local matches already paint on the keystroke,
+                // so the remote request can start sooner without spamming.
+                self.live_search_due = Some(ctx.time + 0.16);
                 self.folder = F_SEARCH;
             } else {
                 self.live_search_due = None;
@@ -1845,24 +2018,14 @@ impl App for OopyloApp {
             self.query = q;
             self.submit_search();
         }
-        let fav_ids: HashSet<String> = self
-            .library
-            .favorites
-            .iter()
-            .map(|t| t.video_id.clone())
-            .collect();
-        let playlist_names: Vec<String> = self
-            .library
-            .playlists
-            .iter()
-            .map(|p| p.name.clone())
-            .collect();
-        let download_ids: HashSet<String> = self
-            .library
-            .downloads
-            .iter()
-            .map(|r| r.video_id().to_string())
-            .collect();
+        // Id snapshots come from a fingerprint-keyed cache: rebuilding
+        // three collections (with string clones) every frame was pure
+        // waste on an unchanged library. Rc clones keep the borrows local
+        // so the page closure can still take &mut self.
+        let (fav_ids_rc, playlist_names_rc, download_ids_rc) = self.library_snapshots();
+        let fav_ids: &HashSet<String> = &fav_ids_rc;
+        let playlist_names: &[String] = &playlist_names_rc;
+        let download_ids: &HashSet<String> = &download_ids_rc;
         let current_id_str = self.current_id();
         let now_secs = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -1880,6 +2043,23 @@ impl App for OopyloApp {
         // artists collapsed, seeded daily rotation.
         let day_seed = now_secs as u64 / 86_400 + 1;
         if self.folder == F_HOME {
+            // Country charts for the "Popular in <region>" shelf: one
+            // request per session (the region is fixed at provider
+            // startup), and only when the shelf is enabled.
+            if !self.country_requested && self.settings.home.show_country {
+                self.country_requested = true;
+                let _ = self.provider.cmd.send(Command::Explore);
+            }
+            // The YouTube Music Home feed (Echo's Home): loaded once on the
+            // first Home visit; "Show more" pages it.
+            if self.settings.home.show_ytm_feed
+                && !self.home_feed_requested
+                && !self.home_feed_loading
+            {
+                self.home_feed_requested = true;
+                self.home_feed_loading = true;
+                let _ = self.provider.cmd.send(Command::HomeFeed);
+            }
             // Expand the taste graph first (bounded, once per seed). The
             // requested set - not the result count - bounds this, so a
             // failing provider is never re-asked with fresh seeds forever.
@@ -1932,9 +2112,9 @@ impl App for OopyloApp {
                         ui,
                         bottom,
                         screen.width(),
-                        &fav_ids,
-                        &playlist_names,
-                        &download_ids,
+                        fav_ids,
+                        playlist_names,
+                        download_ids,
                         current_id_str.as_deref(),
                         &mut sidebar_toggle,
                         &mut album_open_flag,
@@ -2014,7 +2194,7 @@ impl App for OopyloApp {
                                         fav,
                                         download_ids.contains(&cur.video_id),
                                         RowKind::NowPlaying,
-                                        &playlist_names,
+                                        playlist_names,
                                         &mut self.hover_key,
                                         crate::views::row_key(
                                             RowKind::NowPlaying,
@@ -2079,7 +2259,7 @@ impl App for OopyloApp {
                                         fav,
                                         download_ids.contains(&t.video_id),
                                         RowKind::Queue,
-                                        &playlist_names,
+                                        playlist_names,
                                         &mut self.hover_key,
                                         key,
                                         self.list_focus == Some(qi),
@@ -2103,7 +2283,7 @@ impl App for OopyloApp {
                     }
                 }
                 F_NOWPLAYING => {
-                    np_outcome = self.draw_now_playing(ui, top, bottom, &fav_ids, &playlist_names);
+                    np_outcome = self.draw_now_playing(ui, top, bottom, fav_ids, playlist_names);
                 }
                 F_LYRICS => {
                     // No space(top) here: the lyrics scroll viewport spans the
@@ -2177,14 +2357,14 @@ impl App for OopyloApp {
                             RowKind::Favorites,
                             &shown,
                             &self.artwork,
-                            &fav_ids,
+                            fav_ids,
                             current_id_str.as_deref(),
-                            &playlist_names,
+                            playlist_names,
                             "favorites",
                             6.0,
                             bottom,
                             &mut self.hover_key,
-                            &download_ids,
+                            download_ids,
                             self.list_focus,
                         )
                         .map(|views::ViewOutcome::Row(i, a)| {
@@ -2249,13 +2429,13 @@ impl App for OopyloApp {
                             ui,
                             &shown,
                             &self.artwork,
-                            &fav_ids,
+                            fav_ids,
                             current_id_str.as_deref(),
-                            &playlist_names,
+                            playlist_names,
                             bottom,
                             now_secs,
                             &mut self.hover_key,
-                            &download_ids,
+                            download_ids,
                             self.list_focus,
                             &mut self.focus_centers,
                         )
@@ -2303,14 +2483,14 @@ impl App for OopyloApp {
                             RowKind::Downloads,
                             &tracks,
                             &self.artwork,
-                            &fav_ids,
+                            fav_ids,
                             current_id_str.as_deref(),
-                            &playlist_names,
+                            playlist_names,
                             "downloads",
                             6.0,
                             bottom,
                             &mut self.hover_key,
-                            &download_ids,
+                            download_ids,
                             self.list_focus,
                         );
                     }
@@ -2322,9 +2502,9 @@ impl App for OopyloApp {
                     outcome = self.draw_album_page(
                         ui,
                         bottom,
-                        &fav_ids,
-                        &playlist_names,
-                        &download_ids,
+                        fav_ids,
+                        playlist_names,
+                        download_ids,
                         current_id_str.as_deref(),
                         &mut sidebar_toggle,
                         &mut album_open_flag,
@@ -2335,9 +2515,9 @@ impl App for OopyloApp {
                     outcome = self.draw_artist_page(
                         ui,
                         bottom,
-                        &fav_ids,
-                        &playlist_names,
-                        &download_ids,
+                        fav_ids,
+                        playlist_names,
+                        download_ids,
                         current_id_str.as_deref(),
                         &mut sidebar_toggle,
                         &mut artist_open_flag,
@@ -2695,7 +2875,7 @@ impl App for OopyloApp {
                                         favored,
                                         download_ids.contains(&t.video_id),
                                         RowKind::Playlist,
-                                        &playlist_names,
+                                        playlist_names,
                                         &mut self.hover_key,
                                         views::row_key(RowKind::Playlist, i, &t.video_id),
                                         focus == Some(i),

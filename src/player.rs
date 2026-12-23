@@ -68,20 +68,11 @@ impl OopyloApp {
         } else {
             None
         };
-        // Subtitle: stalled state wins over the artist. Elapsed/total are
-        // a separate trailing label, so truncating a long artist never
-        // hides the times (the top-edge scrub only shows them on hover).
+        // Subtitle: stalled state wins over the artist. Elapsed/total live
+        // in the seek row below, so truncating a long artist never hides
+        // them.
         let sub_plain = state_label.clone().unwrap_or_else(|| cur_artist.clone());
         let sub_is_state = state_label.is_some();
-        let times_text = if has_current {
-            format!(
-                "{} / {}",
-                format_time(self.seek_secs as u32),
-                format_time(cur_dur_f32 as u32)
-            )
-        } else {
-            String::new()
-        };
 
         let mode = bar_mode(player_rect.width());
         let inner_w = (player_rect.width() - 16.0).max(160.0);
@@ -93,7 +84,6 @@ impl OopyloApp {
         // offers exactly what this hides (player_ui::overflow_items).
         let controls = bar_controls(mode, full_transport, has_current);
         let show_title = mode != BarMode::Mini;
-        let stack_w = (left_w - 52.0).max(40.0);
 
         let mut act_retry = false;
         let mut act_fav = false;
@@ -143,68 +133,75 @@ impl OopyloApp {
                 ui.horizontal(|ui| {
                     // Left: 44pt artwork + title stack (artwork only in
                     // Mini mode).
-                    ui.horizontal(|ui| {
-                        let art_r = theme::concentric(theme::RADIUS_18, 8.0);
+                    // Track chip: a rounded surface holding artwork and
+                    // title/artist, like the reference bar's left card. The
+                    // whole chip is the way into Now Playing.
+                    let chip = ui.allocate_response(vec2(left_w, 44.0), Sense::Click);
+                    let cr = chip.rect;
+                    title_rect_cap = Some(cr);
+                    let art_side = 36.0;
+                    let art_rect = rect(
+                        cr.min.x + 4.0,
+                        cr.center().y - art_side / 2.0,
+                        art_side,
+                        art_side,
+                    );
+                    let text_x = art_rect.max.x + 8.0;
+                    let text_w = (cr.max.x - text_x - 8.0).max(20.0);
+                    let st = TextStyle::new(theme::TYPE_13).weight(Weight::Semibold);
+                    let st2 = TextStyle::new(theme::TYPE_11);
+                    let title_text = if show_title {
+                        fit_text(ui, &cur_title, &st, text_w)
+                    } else {
+                        String::new()
+                    };
+                    let title_layout = ui.layout_text(&title_text, &st);
+                    let sub_text = if show_title {
+                        fit_text(ui, &sub_plain, &st2, text_w)
+                    } else {
+                        String::new()
+                    };
+                    let sub_layout = ui.layout_text(&sub_text, &st2);
+                    {
+                        let mut p = ui.painter();
+                        p.fill(
+                            cr,
+                            Corner::Radius(theme::concentric(theme::RADIUS_18, 8.0)),
+                            pal.text_primary.alpha(0.06),
+                        );
                         match cur_art {
-                            Some(id) => {
-                                ui.image(id, vec2(44.0, 44.0), art_r);
-                            }
+                            Some(id) => p.image(
+                                art_rect,
+                                Corner::Radius(8.0),
+                                id,
+                                rect(0.0, 0.0, 1.0, 1.0),
+                                Color::WHITE,
+                            ),
                             None => {
-                                let resp = ui.allocate_response(vec2(44.0, 44.0), Sense::Hover);
-                                let r = resp.rect;
-                                let mut p = ui.painter();
-                                p.fill(r, Corner::Radius(art_r), pal.surface_raised);
-                                p.icon(r.center(), 22.0, Icon::Music, pal.text_tertiary);
+                                p.fill(art_rect, Corner::Radius(8.0), pal.surface_raised);
+                                p.icon(art_rect.center(), 18.0, Icon::Music, pal.text_tertiary);
                             }
                         }
                         if show_title {
-                            ui.space(8.0);
-                            ui.vertical(stack_w, |ui| {
-                                let st = TextStyle::new(theme::TYPE_13).weight(Weight::Semibold);
-                                let st2 = TextStyle::new(theme::TYPE_11);
-                                // Measure the rendered text instead of
-                                // guessing a chars-per-point ratio.
-                                let title_text = fit_text(ui, &cur_title, &st, stack_w);
-                                let layout = ui.layout_text(&title_text, &st);
-                                let times_layout = if times_text.is_empty() {
-                                    None
+                            p.text(
+                                vec2(text_x, cr.center().y - 15.0),
+                                &title_layout,
+                                pal.text_primary,
+                            );
+                            p.text(
+                                vec2(text_x, cr.center().y + 3.0),
+                                &sub_layout,
+                                if sub_is_state {
+                                    pal.accent
                                 } else {
-                                    Some(ui.layout_text(&times_text, &st2))
-                                };
-                                let times_w =
-                                    times_layout.as_ref().map(|l| l.size.x + 8.0).unwrap_or(0.0);
-                                let sub_text =
-                                    fit_text(ui, &sub_plain, &st2, (stack_w - times_w).max(20.0));
-                                let sub_layout = ui.layout_text(&sub_text, &st2);
-                                // The whole title/artist stack is the way into
-                                // Now Playing (the familiar "tap the mini
-                                // player" gesture), not just the title line.
-                                let stack = ui.allocate_response(vec2(stack_w, 32.0), Sense::Click);
-                                title_rect_cap = Some(stack.rect);
-                                let mut p = ui.painter();
-                                p.text(stack.rect.min, &layout, pal.text_primary);
-                                p.text(
-                                    vec2(stack.rect.min.x, stack.rect.min.y + 17.0),
-                                    &sub_layout,
-                                    if sub_is_state {
-                                        pal.accent
-                                    } else {
-                                        pal.text_secondary
-                                    },
-                                );
-                                if let Some(tl) = &times_layout {
-                                    p.text(
-                                        vec2(stack.rect.max.x - tl.size.x, stack.rect.min.y + 17.0),
-                                        tl,
-                                        pal.text_tertiary,
-                                    );
-                                }
-                                if stack.clicked() && has_current {
-                                    act_nowplaying = true;
-                                }
-                            });
+                                    pal.text_secondary
+                                },
+                            );
                         }
-                    });
+                    }
+                    if chip.clicked() && has_current {
+                        act_nowplaying = true;
+                    }
                     // Spacer pushes the right block to the edge; the
                     // transport itself is overlaid dead-center below, so
                     // unequal wings cannot drift Play off-center.
@@ -488,9 +485,9 @@ impl OopyloApp {
                 let tw = bar_transport_w(full_transport);
                 let t_rect = rect(
                     player_rect.center().x - tw / 2.0,
-                    player_rect.min.y + 8.0 + (44.0 - 34.0) / 2.0,
+                    player_rect.min.y + 8.0 + (44.0 - 40.0) / 2.0,
                     tw,
-                    34.0,
+                    40.0,
                 );
                 transport_actions = ui.in_rect("transport-center", t_rect, |ui| {
                     crate::player_ui::transport_row(
@@ -499,44 +496,46 @@ impl OopyloApp {
                         &motion,
                         &view,
                         &TransportRowOpts {
-                            btn: 28.0,
-                            play: 34.0,
-                            play_circle: 28.0,
-                            glyph: 15.0,
-                            spacing: 2.0,
+                            btn: 30.0,
+                            play: 40.0,
+                            play_circle: 40.0,
+                            glyph: 17.0,
+                            spacing: 4.0,
                             shuffle_repeat: full_transport,
                             seed: "play-morph",
                         },
                     )
                 });
-                // Scrub overlay hugging the top edge: a 16pt strip
-                // inset to start after the artwork (so a wavy track or
-                // tall pill never paints over the art/title corner);
-                // the hover time preview floats below it, in the card.
-                let scrub_x = player_rect.min.x + 56.0;
-                let scrub_w = (player_rect.max.x - 18.0 - scrub_x).max(80.0);
-                let seek = ui.in_rect(
-                    "player-scrub",
-                    rect(scrub_x, player_rect.min.y + 1.0, scrub_w, 16.0),
-                    |ui| {
-                        let sctx = self.seek_ctx(pal.calm);
-                        // Tooltip above the strip: below it would land on
-                        // the title row.
-                        seek_line(
-                            ui,
-                            &pal,
-                            &mut self.seek_secs,
-                            cur_dur_f32,
-                            scrub_w,
-                            16.0,
-                            false,
-                            &sctx,
-                        )
-                    },
-                );
-                self.seek_dragging = seek.dragging;
-                seek_live = crate::player_ui::throttle_seek(self.last_scrub_seek, seek.live);
-                seek_request = seek.released;
+                // Second row: elapsed | seek scrub | total, like the
+                // reference bar's bottom line. The thumb is the style's
+                // (M3 pill by default); the hover preview floats above.
+                ui.space(4.0);
+                ui.horizontal(|ui| {
+                    let st = TextStyle::new(theme::TYPE_11);
+                    let el_text = format_time(self.seek_secs as u32);
+                    let tot_text = format_time(cur_dur_f32 as u32);
+                    let el_l = ui.layout_text(&el_text, &st);
+                    let tot_l = ui.layout_text(&tot_text, &st);
+                    let seek_w = (inner_w - el_l.size.x - tot_l.size.x - 24.0).max(60.0);
+                    ui.caption(&el_text);
+                    ui.space(8.0);
+                    let sctx = self.seek_ctx(pal.calm);
+                    let seek = seek_line(
+                        ui,
+                        &pal,
+                        &mut self.seek_secs,
+                        cur_dur_f32,
+                        seek_w,
+                        22.0,
+                        false,
+                        &sctx,
+                    );
+                    self.seek_dragging = seek.dragging;
+                    seek_live = crate::player_ui::throttle_seek(self.last_scrub_seek, seek.live);
+                    seek_request = seek.released;
+                    ui.space(8.0);
+                    ui.caption(&tot_text);
+                });
                 if show_retry {
                     ui.space(2.0);
                     ui.horizontal(|ui| {

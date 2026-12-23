@@ -4,6 +4,8 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
+base64 = "0.22"
+flate2 = "1"
 rust-glass = "=0.4.0"
 innertube-rs = "=0.14.1"
 rodio = { version = "=0.23.0", features = ["symphonia-all"] }
@@ -16,6 +18,14 @@ reqwest = { version = "0.12", default-features = false, features = ["blocking", 
 playwire = "=2.2.0"
 raw-window-handle = "0.6"
 roxmltree = "0.21.3"
+
+# Full whole-program optimization for the shipped binary: fat LTO lets
+# cross-crate calls (rust-glass widgets, rodio, symphonia) inline into
+# oopylo's hot paths, and one codegen unit avoids cross-unit inlining
+# barriers. Costs build time, buys runtime speed and a smaller exe.
+[profile.release]
+lto = "fat"
+codegen-units = 1
 
 [profile.dev.package."*"]
 opt-level = 3

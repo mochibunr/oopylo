@@ -253,8 +253,11 @@ impl Recovery {
 
 /// Buffering hysteresis, in bytes of buffered-ahead data. The fetcher's
 /// minimum target equals RESUME_AHEAD, so a resume is always reachable.
+/// RESUME_AHEAD is deliberately generous (~17 s at 48 kbps MP4 audio,
+/// ~7 s at 128 kbps): the user accepts a slower first load but not
+/// repeated mid-song stalls, so each resume starts with a real cushion.
 pub const LOW_AHEAD: u64 = 128 * 1024;
-pub const RESUME_AHEAD: u64 = 384 * 1024;
+pub const RESUME_AHEAD: u64 = 768 * 1024;
 
 /// Pause into Buffering when the buffer runs this low.
 pub fn should_buffer(ahead: u64) -> bool {
@@ -264,6 +267,13 @@ pub fn should_buffer(ahead: u64) -> bool {
 /// Leave Buffering only once this much is buffered again.
 pub fn can_resume(ahead: u64) -> bool {
     ahead >= RESUME_AHEAD
+}
+
+/// After the second mid-song stall in one track, stop oscillating
+/// buffer/pause and switch to the whole-file download (once per track).
+/// The very first load is exempt: it may take as long as it needs.
+pub fn should_switch_to_download(stalls: u32, already_tried_download: bool) -> bool {
+    stalls >= 2 && !already_tried_download
 }
 
 /// Whether low buffered-ahead data should pause playback. Near the end of a
@@ -456,6 +466,17 @@ mod tests {
         let mut rp = ResumePoint::default();
         rp.capture(Duration::from_millis(400));
         assert_eq!(rp.peek(), None);
+    }
+
+    #[test]
+    fn slow_stream_switches_to_download_once() {
+        assert!(!should_switch_to_download(0, false));
+        assert!(
+            !should_switch_to_download(1, false),
+            "first stall keeps streaming"
+        );
+        assert!(should_switch_to_download(2, false));
+        assert!(!should_switch_to_download(3, true), "only once per track");
     }
 
     #[test]

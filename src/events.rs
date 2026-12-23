@@ -37,7 +37,12 @@ impl OopyloApp {
                         format!("{} songs", deduped.len())
                     };
                     if let Some(q) = self.pending_query.take() {
-                        self.last_search = Some((q, deduped.clone()));
+                        // Small newest-first result cache (8): retyping a
+                        // recent query paints instantly while the fresh
+                        // request runs.
+                        self.search_cache.retain(|(cq, _)| cq != &q);
+                        self.search_cache.insert(0, (q, deduped.clone()));
+                        self.search_cache.truncate(8);
                     }
                     self.results = deduped;
                 }
@@ -255,6 +260,9 @@ impl OopyloApp {
                         // One retry for a transient failure; more would
                         // re-request every frame on a permanent one.
                         self.artwork_requested.remove(&video_id);
+                        // The scan is fingerprint-gated; reset it so the
+                        // retry is actually issued.
+                        self.art_scan_fp = 0;
                     }
                 }
                 Event::HeroArtwork {
@@ -274,6 +282,31 @@ impl OopyloApp {
                         }
                         self.hero_art = Some((video_id, id));
                     }
+                }
+                Event::HomeFeedDone {
+                    shelves,
+                    continuation,
+                    append,
+                } => {
+                    self.home_feed_loading = false;
+                    self.home_feed_error = None;
+                    if append {
+                        self.home_feed.extend(shelves);
+                    } else {
+                        self.home_feed = shelves;
+                    }
+                    self.home_feed_token = continuation;
+                    // New cards: let the artwork scan run again.
+                    self.art_scan_fp = 0;
+                }
+                Event::HomeFeedFailed(message) => {
+                    self.home_feed_loading = false;
+                    self.home_feed_error = Some(message);
+                }
+                Event::ExploreResults(tracks) => {
+                    // Country charts for Home; empty on failure (the shelf
+                    // simply does not appear).
+                    self.home_country = tracks;
                 }
                 Event::RelatedResults {
                     for_video_id,

@@ -23,6 +23,27 @@ use crate::dsp::{DspParams, DspSource};
 use crate::logging;
 use crate::stream::{BufferStatus, StreamBuffer};
 
+/// Runs seeks in order; while one is waiting, only the newest is kept.
+fn spawn_seek_worker(
+    pending: Arc<AtomicU64>,
+) -> std::sync::mpsc::Sender<(Arc<Player>, Duration)> {
+    let (tx, rx) = std::sync::mpsc::channel::<(Arc<Player>, Duration)>();
+    std::thread::spawn(move || {
+        while let Ok(mut job) = rx.recv() {
+            let mut taken = 1;
+            while let Ok(newer) = rx.try_recv() {
+                job = newer;
+                taken += 1;
+            }
+            if let Err(e) = job.0.try_seek(job.1) {
+                logging::audio_always(format!("seek failed: {e:?}"));
+            }
+            pending.fetch_sub(taken, Ordering::Release);
+        }
+    });
+    tx
+}
+
 #[derive(Clone)]
 enum SourceKind {
     File(PathBuf),
@@ -31,7 +52,7 @@ enum SourceKind {
 
 /// Fading-out secondary deck during an overlapping equal-power crossfade.
 struct OutgoingDeck {
-    player: Player,
+    player: Arc<Player>,
     buffer: Option<Arc<StreamBuffer>>,
     started: Instant,
     duration: Duration,
@@ -40,7 +61,11 @@ struct OutgoingDeck {
 
 pub struct AudioEngine {
     sink: Option<MixerDeviceSink>,
-    player: Option<Player>,
+    player: Option<Arc<Player>>,
+    /// Worker for seeks that may wait on the network.
+    seek_tx: Option<std::sync::mpsc::Sender<(Arc<Player>, Duration)>>,
+    /// Seeks sent to the worker and not finished yet.
+    seeks_pending: Arc<AtomicU64>,
     outgoing: Option<OutgoingDeck>,
     source: Option<SourceKind>,
     /// Shared lock-free DSP params (10-band EQ, loudness normalization).
@@ -68,6 +93,8 @@ impl AudioEngine {
         let mut engine = Self {
             sink: None,
             player: None,
+            seek_tx: None,
+            seeks_pending: Arc::new(AtomicU64::new(0)),
             outgoing: None,
             source: None,
             dsp: Arc::new(DspParams::new()),
@@ -149,7 +176,7 @@ impl AudioEngine {
         let player = Player::connect_new(sink.mixer());
         self.outgoing = None;
         self.sink = Some(sink);
-        self.player = Some(player);
+        self.player = Some(Arc::new(player));
         if let Ok(mut s) = self.device_error.lock() {
             *s = None;
         }
@@ -253,7 +280,7 @@ impl AudioEngine {
         });
         let fresh = Player::connect_new(sink.mixer());
         fresh.set_volume(0.0);
-        self.player = Some(fresh);
+        self.player = Some(Arc::new(fresh));
         self.total = None;
         self.source_pos = None;
         self.last_pos = Duration::ZERO;
@@ -426,6 +453,10 @@ impl AudioEngine {
     /// device is gone, the last known position is returned so a reopen can
     /// resume there.
     pub fn position(&mut self) -> Duration {
+        // Show the target until the threaded seek lands.
+        if self.seeks_pending.load(Ordering::Acquire) > 0 {
+            return self.last_pos;
+        }
         if let Some(frames) = &self.source_pos {
             let secs = frames.load(Ordering::Relaxed) as f64 / self.source_rate.max(1) as f64;
             let pos = Duration::from_secs_f64(secs);
@@ -441,9 +472,26 @@ impl AudioEngine {
         let Some(player) = &self.player else {
             return Err("no audio output device".to_string());
         };
-        player
-            .try_seek(pos)
-            .map_err(|e| format!("seek failed: {e:?}"))?;
+        // `try_seek` blocks until the audio thread has seeked. On a partly
+        // downloaded stream that thread may be waiting for the network, so
+        // the wait happens on a worker instead of the UI thread.
+        let streaming = self
+            .buffer()
+            .is_some_and(|b| b.status() != BufferStatus::Complete);
+        if streaming {
+            let player = Arc::clone(player);
+            let pending = &self.seeks_pending;
+            let tx = self
+                .seek_tx
+                .get_or_insert_with(|| spawn_seek_worker(Arc::clone(pending)));
+            pending.fetch_add(1, Ordering::Release);
+            tx.send((player, pos))
+                .map_err(|_| "seek worker stopped".to_string())?;
+        } else {
+            player
+                .try_seek(pos)
+                .map_err(|e| format!("seek failed: {e:?}"))?;
+        }
         self.last_pos = pos;
         Ok(())
     }

@@ -30,14 +30,25 @@ pub enum Density {
     Compact,
 }
 
-/// Overall visual language: the Liquid Glass look, or the quiet flat
-/// "Calm" system from CALMDESIGN.md (warm neutrals, sage accent, no glass).
+/// Overall visual language: the Liquid Glass look, the quiet flat
+/// "Calm" system from CALMDESIGN.md (warm neutrals, sage accent, no
+/// glass), or Material 3 (tonal palette from the accent seed, flat
+/// tonal surfaces, state layers - the system EchoMusic's UI follows).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum UiStyle {
     #[default]
     LiquidGlass,
     Calm,
+    Material3,
+}
+
+impl UiStyle {
+    /// Flat (glassless) styles: solid surfaces, no blur or backdrop
+    /// effects. Both Calm and Material 3 are flat by definition.
+    pub fn is_flat(self) -> bool {
+        !matches!(self, UiStyle::LiquidGlass)
+    }
 }
 
 /// Lyrics font size as a percentage (1..=100) of the maximum scale.
@@ -412,6 +423,10 @@ pub enum LyricsAlign {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LyricsProvider {
+    BetterLyrics,
+    Unison,
+    LyricsPlus,
+    Kugou,
     Lrclib,
     Lastwave,
     Amll,
@@ -419,10 +434,23 @@ pub enum LyricsProvider {
 }
 
 impl LyricsProvider {
-    pub const ALL: [LyricsProvider; 4] = [Self::Lrclib, Self::Lastwave, Self::Amll, Self::YtMusic];
+    pub const ALL: [LyricsProvider; 8] = [
+        Self::Lrclib,
+        Self::BetterLyrics,
+        Self::Unison,
+        Self::LyricsPlus,
+        Self::Amll,
+        Self::Lastwave,
+        Self::Kugou,
+        Self::YtMusic,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
+            Self::BetterLyrics => "Better Lyrics",
+            Self::Unison => "Unison",
+            Self::LyricsPlus => "LyricsPlus",
+            Self::Kugou => "KuGou",
             Self::Lrclib => "LRCLIB",
             Self::Lastwave => "LastWave",
             Self::Amll => "AMLL TTML",
@@ -432,6 +460,10 @@ impl LyricsProvider {
 
     pub fn hint(self) -> &'static str {
         match self {
+            Self::BetterLyrics => "Word-timed TTML",
+            Self::Unison => "Community lyrics, TTML or LRC",
+            Self::LyricsPlus => "Syllable-level timings",
+            Self::Kugou => "Large karaoke catalog, strong on Asian music",
             Self::Lrclib => "Open lyrics database; word sync when available",
             Self::Lastwave => "Word-level timings, keyless",
             Self::Amll => "Community TTML with word timings",
@@ -451,6 +483,9 @@ pub struct LyricsSettings {
     pub backdrop_blur: f32,
     /// Sources tried top to bottom; empty means all in the default order.
     pub providers: Vec<LyricsProvider>,
+    /// Which set of sources the saved list has seen (0 = the first four).
+    #[serde(default)]
+    pub providers_rev: u32,
 }
 
 impl Default for LyricsSettings {
@@ -462,6 +497,7 @@ impl Default for LyricsSettings {
             default_offset: 0.0,
             backdrop_blur: 28.0,
             providers: LyricsProvider::ALL.to_vec(),
+            providers_rev: 1,
         }
     }
 }
@@ -474,6 +510,11 @@ pub struct HomePrefs {
     pub show_quick_access: bool,
     pub show_made_for_you: bool,
     pub show_playlists: bool,
+    /// "Popular in <region>" shelf fed by the source's country charts.
+    pub show_country: bool,
+    /// The YouTube Music Home feed (Echo-style browse sections) at the
+    /// top of Home.
+    pub show_ytm_feed: bool,
     /// Maximum cards drawn per shelf (3..=6).
     pub cards_per_shelf: u32,
     /// 0 = stay close to your strongest saves, 1 = explore more.
@@ -486,6 +527,8 @@ impl Default for HomePrefs {
             show_quick_access: true,
             show_made_for_you: true,
             show_playlists: true,
+            show_country: true,
+            show_ytm_feed: true,
             cards_per_shelf: 6,
             variety: 0.45,
         }
@@ -517,6 +560,10 @@ pub struct SystemSettings {
     pub toast_on_track_change: bool,
     pub remember_window: bool,
     pub remember_page: bool,
+    /// ISO 3166 alpha-2 country code sent to the source (YouTube `GL`),
+    /// so search, radio and the Home charts follow the user's country.
+    /// Defaults from the OS locale when readable, else "US".
+    pub region: String,
 }
 
 impl Default for SystemSettings {
@@ -526,8 +573,28 @@ impl Default for SystemSettings {
             toast_on_track_change: false,
             remember_window: true,
             remember_page: true,
+            region: default_region(),
         }
     }
+}
+
+/// Best-effort country from the environment: `LANG`/`LC_ALL` like
+/// `en_GB.UTF-8` or `id_ID` carry the region after the underscore.
+/// Windows GUI apps usually have neither, so "US" (the source default)
+/// remains the fallback; the user can change it in Settings > System.
+fn default_region() -> String {
+    for key in ["LC_ALL", "LC_MESSAGES", "LANG"] {
+        if let Ok(v) = std::env::var(key) {
+            let base = v.split('.').next().unwrap_or("");
+            if let Some(region) = base.split(['_', '-']).nth(1) {
+                let r = region.trim().to_ascii_uppercase();
+                if r.len() == 2 && r.chars().all(|c| c.is_ascii_alphabetic()) {
+                    return r;
+                }
+            }
+        }
+    }
+    "US".to_string()
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -632,6 +699,15 @@ impl Settings {
         if providers.is_empty() {
             providers = LyricsProvider::ALL.to_vec();
         }
+        // A list saved before the new sources existed gains them once.
+        if self.lyrics.providers_rev < 1 {
+            for p in LyricsProvider::ALL {
+                if !providers.contains(&p) {
+                    providers.push(p);
+                }
+            }
+            self.lyrics.providers_rev = 1;
+        }
         self.lyrics.providers = providers;
         self.home.cards_per_shelf = self.home.cards_per_shelf.clamp(3, 6);
         self.home.variety = if self.home.variety.is_finite() {
@@ -664,6 +740,13 @@ impl Settings {
         };
         self.lyrics.default_offset = self.lyrics.default_offset.clamp(-5.0, 5.0);
         self.appearance.seek_bar = self.appearance.seek_bar.sanitized();
+        // Region: a 2-letter uppercase ASCII code, else the source default.
+        let r = self.system.region.trim().to_ascii_uppercase();
+        self.system.region = if r.len() == 2 && r.chars().all(|c| c.is_ascii_alphabetic()) {
+            r
+        } else {
+            "US".to_string()
+        };
         self.lyrics.backdrop_blur = self.lyrics.backdrop_blur.clamp(0.0, 60.0);
         self.lyrics.size = self.lyrics.size.sanitized();
         self.storage.cache_cap_mb = self.storage.cache_cap_mb.clamp(64, 8192);
@@ -726,6 +809,27 @@ mod tests {
             SeekBarSettings::default(),
             "missing seek bar settings take defaults"
         );
+    }
+
+    #[test]
+    fn region_sanitizes_and_roundtrips() {
+        let mut s = Settings::default();
+        s.system.region = " id ".to_string();
+        s.sanitize();
+        assert_eq!(s.system.region, "ID", "trimmed + uppercased");
+        s.system.region = "Narnia".to_string();
+        s.sanitize();
+        assert_eq!(
+            s.system.region, "US",
+            "invalid falls back to the source default"
+        );
+        s.system.region = "GB".to_string();
+        let text = serde_json::to_string(&s).unwrap();
+        let back: Settings = serde_json::from_str(&text).unwrap();
+        assert_eq!(back.system.region, "GB");
+        // Old files without the field get the locale-derived default.
+        let old: Settings = serde_json::from_str("{}").unwrap();
+        assert_eq!(old.system.region, default_region());
     }
 
     #[test]

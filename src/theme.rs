@@ -197,6 +197,12 @@ pub struct Palette {
     pub dark: bool,
     /// True for the flat Calm system (CALMDESIGN.md).
     pub calm: bool,
+    /// Flat (glassless) surface style: Calm and Material 3. Drives the flat
+    /// backdrop; Liquid Glass is the only non-flat style.
+    pub flat: bool,
+    /// Material 3 role palette: M3 shape rules (pill indicators, circular
+    /// icon containers) apply where a style can change them.
+    pub material: bool,
     pub accent: Color,
     pub accent_soft: Color,
     pub text_primary: Color,
@@ -219,6 +225,8 @@ impl Palette {
             Self {
                 dark,
                 calm: false,
+                flat: false,
+                material: false,
                 accent,
                 accent_soft: accent.alpha(0.18),
                 text_primary: Color::gray(0.97),
@@ -238,6 +246,8 @@ impl Palette {
             Self {
                 dark,
                 calm: false,
+                flat: false,
+                material: false,
                 accent,
                 accent_soft: accent.alpha(0.10),
                 text_primary: Color::gray(0.10),
@@ -264,6 +274,8 @@ impl Palette {
             Self {
                 dark,
                 calm: true,
+                flat: true,
+                material: false,
                 accent: Color::hex(0x7B_A896),
                 accent_soft: Color::hex(0x1F_2E28),
                 text_primary: Color::hex(0xEC_EAE4),
@@ -283,6 +295,8 @@ impl Palette {
             Self {
                 dark,
                 calm: true,
+                flat: true,
+                material: false,
                 accent: Color::hex(0x3D_6B5E),
                 accent_soft: Color::hex(0xE7_EFEA),
                 text_primary: Color::hex(0x1F_2421),
@@ -300,8 +314,206 @@ impl Palette {
             }
         }
     }
+
+    /// Material 3 (Material You) scheme from the accent as the seed,
+    /// following EchoMusic's implementation: OKLCH tonal palettes with
+    /// the standard M3 role tones (primary 40/80, surfaces 98/6,
+    /// containers, outline roles). Flat tonal surfaces, state-layer
+    /// hovers, and a primary accent derived from the seed rather than
+    /// the raw accent.
+    pub fn material3(dark: bool, seed: Color) -> Self {
+        let s = m3_scheme(seed, dark);
+        Self {
+            dark,
+            calm: false,
+            flat: true,
+            material: true,
+            accent: s.primary,
+            // Selection tints paint over row content (the sliding nav
+            // highlight draws after its rows), so - like the glass
+            // palette's 18% accent - they must stay translucent.
+            accent_soft: s.primary_container.alpha(0.60),
+            text_primary: s.on_surface,
+            text_secondary: s.on_surface_variant,
+            text_tertiary: s.outline,
+            separator: s.outline_variant,
+            // M3 state layers: the "on surface" color at 8% / 12%.
+            hover: s.on_surface.alpha(if dark { 0.10 } else { 0.08 }),
+            pressed: s.on_surface.alpha(if dark { 0.14 } else { 0.12 }),
+            surface: s.surface,
+            surface_raised: s.surface_container_high,
+            danger: s.error,
+            success: if dark {
+                rgb(0x6D, 0xD5, 0x8F)
+            } else {
+                rgb(0x1E, 0x7D, 0x4A)
+            },
+            on_accent: s.on_primary,
+            scrim: Color::BLACK.alpha(0.32),
+        }
+    }
 }
 
+// ---- Material 3 tonal scheme (OKLCH, Echo-style) ----
+// Computed in f64: the OKLab matrices are standard double-precision
+// constants, and f32 literals cannot represent them exactly.
+
+fn srgb_to_linear(v: f64) -> f64 {
+    if v <= 0.04045 {
+        v / 12.92
+    } else {
+        ((v + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+fn linear_to_srgb(v: f64) -> f64 {
+    if v <= 0.0031308 {
+        12.92 * v
+    } else {
+        1.055 * v.powf(1.0 / 2.4) - 0.055
+    }
+}
+
+/// sRGB color -> OKLab (l, a, b).
+fn color_to_oklab(c: Color) -> (f64, f64, f64) {
+    let [r, g, b, _] = c.to_array();
+    let r = srgb_to_linear(r as f64);
+    let g = srgb_to_linear(g as f64);
+    let b = srgb_to_linear(b as f64);
+    let l = (0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b).cbrt();
+    let m = (0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b).cbrt();
+    let s = (0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b).cbrt();
+    (
+        0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * s,
+        1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s,
+        0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s,
+    )
+}
+
+/// OKLab -> linear sRGB.
+fn oklab_to_linear(l: f64, a: f64, b: f64) -> (f64, f64, f64) {
+    let lc = l + 0.3963377774 * a + 0.2158037573 * b;
+    let mc = l - 0.1055613458 * a - 0.0638541728 * b;
+    let sc = l - 0.0894841775 * a - 1.2914855480 * b;
+    let (lc, mc, sc) = (lc * lc * lc, mc * mc * mc, sc * sc * sc);
+    (
+        4.0767416621 * lc - 3.3077115913 * mc + 0.2309699292 * sc,
+        -1.2684380046 * lc + 2.6097574011 * mc - 0.3413193965 * sc,
+        -0.0041960863 * lc - 0.7034186147 * mc + 1.7076147010 * sc,
+    )
+}
+
+fn in_gamut(r: f64, g: f64, b: f64) -> bool {
+    const EPS: f64 = 1e-4;
+    let ok = |v: f64| (-EPS..=1.0 + EPS).contains(&v);
+    ok(r) && ok(g) && ok(b)
+}
+
+/// OKLCH -> sRGB, reducing chroma by bisection until the color is in
+/// gamut (the standard approach; hue and lightness are preserved).
+fn oklch_to_color(l: f64, c: f64, h: f64) -> Color {
+    if l <= 0.0 {
+        return Color::BLACK;
+    }
+    if l >= 1.0 {
+        return Color::WHITE;
+    }
+    let rad = h.to_radians();
+    let (cos, sin) = (rad.cos(), rad.sin());
+    let (mut r, mut g, mut b) = oklab_to_linear(l, c * cos, c * sin);
+    if !in_gamut(r, g, b) {
+        let (mut lo, mut hi) = (0.0f64, c);
+        for _ in 0..22 {
+            let mid = (lo + hi) / 2.0;
+            let (mr, mg, mb) = oklab_to_linear(l, mid * cos, mid * sin);
+            if in_gamut(mr, mg, mb) {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        let (rr, gg, bb) = oklab_to_linear(l, lo * cos, lo * sin);
+        r = rr;
+        g = gg;
+        b = bb;
+    }
+    let to8 = |v: f64| (linear_to_srgb(v.clamp(0.0, 1.0)).clamp(0.0, 1.0) * 255.0).round() as u8;
+    rgb(to8(r), to8(g), to8(b))
+}
+
+/// M3 tone (0-100, L*) -> OKLab lightness.
+fn tone_to_lightness(t: f32) -> f64 {
+    let t = t.clamp(0.0, 100.0) as f64;
+    let y = if t > 8.0 {
+        let v = (t + 16.0) / 116.0;
+        v * v * v
+    } else {
+        t / 903.2963
+    };
+    y.cbrt()
+}
+
+/// One tonal palette (hue + chroma) sampled at Material tones.
+#[derive(Clone, Copy)]
+struct TonalPalette {
+    hue: f32,
+    chroma: f32,
+}
+
+impl TonalPalette {
+    fn tone(self, t: f32) -> Color {
+        oklch_to_color(tone_to_lightness(t), self.chroma as f64, self.hue as f64)
+    }
+}
+
+/// The M3 roles oopylo paints with.
+struct M3Scheme {
+    primary: Color,
+    on_primary: Color,
+    primary_container: Color,
+    surface: Color,
+    surface_container_high: Color,
+    on_surface: Color,
+    on_surface_variant: Color,
+    outline: Color,
+    outline_variant: Color,
+    error: Color,
+}
+
+/// Tonal-spot scheme (M3's baseline style; Echo's default recipe).
+fn m3_scheme(seed: Color, dark: bool) -> M3Scheme {
+    let (_, a, b) = color_to_oklab(seed);
+    let hue = (b.atan2(a).to_degrees() + 360.0) % 360.0;
+    let primary = TonalPalette {
+        hue: hue as f32,
+        chroma: 0.125,
+    };
+    let neutral = TonalPalette {
+        hue: hue as f32,
+        chroma: 0.008,
+    };
+    let neutral_variant = TonalPalette {
+        hue: hue as f32,
+        chroma: 0.017,
+    };
+    let error = TonalPalette {
+        hue: 29.0,
+        chroma: 0.19,
+    };
+    let pick = |light: f32, dark_t: f32| if dark { dark_t } else { light };
+    M3Scheme {
+        primary: primary.tone(pick(40.0, 80.0)),
+        on_primary: primary.tone(pick(100.0, 20.0)),
+        primary_container: primary.tone(pick(90.0, 30.0)),
+        surface: neutral.tone(pick(98.0, 6.0)),
+        surface_container_high: neutral.tone(pick(92.0, 17.0)),
+        on_surface: neutral.tone(pick(10.0, 90.0)),
+        on_surface_variant: neutral_variant.tone(pick(30.0, 80.0)),
+        outline: neutral_variant.tone(pick(50.0, 60.0)),
+        outline_variant: neutral_variant.tone(pick(80.0, 30.0)),
+        error: error.tone(pick(40.0, 80.0)),
+    }
+}
 /// Resolve the effective appearance: Auto follows the OS.
 pub fn is_dark(mode: ThemeMode, os_dark: bool) -> bool {
     match mode {
@@ -381,22 +593,27 @@ pub fn extract_accent_from_rgba(rgba: &[u8]) -> Option<(u8, u8, u8)> {
 /// Configure the framework theme from settings (called every frame; cheap).
 pub fn apply(ctx: &mut Context, a: &Appearance, os_dark: bool, adaptive: Option<(u8, u8, u8)>) {
     let dark = is_dark(a.theme, os_dark);
-    let calm = a.style == UiStyle::Calm;
-    let accent = if calm {
-        Palette::calm(dark).accent
-    } else {
-        accent_color(a, adaptive)
+    let seed = accent_color(a, adaptive);
+    // Styles that replace the accent presets with their own palette
+    // (Calm: fixed sage; Material 3: tonal primary from the seed).
+    let style_pal = match a.style {
+        UiStyle::Calm => Some(Palette::calm(dark)),
+        UiStyle::Material3 => Some(Palette::material3(dark, seed)),
+        UiStyle::LiquidGlass => None,
     };
+    let accent = style_pal.map(|p| p.accent).unwrap_or(seed);
     ctx.theme.dark = dark;
     ctx.theme.accent = accent;
     set_accent(accent);
     ctx.theme.reduce_motion = a.reduce_motion;
-    // Calm is glassless by definition (CALMDESIGN: flat tonal surfaces).
-    ctx.theme.reduce_transparency = a.reduce_transparency || calm;
+    // Flat styles are glassless by definition (Calm per CALMDESIGN,
+    // Material 3 per its tonal-surface system).
+    let flat_style = a.style.is_flat();
+    ctx.theme.reduce_transparency = a.reduce_transparency || flat_style;
     // Every framework material flattens too (menus, tooltips, toasts,
     // sliders, panels). Switching back restores the Liquid Glass presets.
-    if calm {
-        let flat = flat_material(Palette::calm(dark).surface_raised);
+    if let Some(sp) = style_pal.filter(|_| flat_style) {
+        let flat = flat_material(sp.surface_raised);
         ctx.theme.regular = flat;
         ctx.theme.clear = flat;
         ctx.theme.thick = flat;
@@ -422,10 +639,10 @@ pub fn apply(ctx: &mut Context, a: &Appearance, os_dark: bool, adaptive: Option<
 /// The palette for the current frame.
 pub fn palette(a: &Appearance, os_dark: bool, adaptive: Option<(u8, u8, u8)>) -> Palette {
     let dark = is_dark(a.theme, os_dark);
-    if a.style == UiStyle::Calm {
-        Palette::calm(dark)
-    } else {
-        Palette::new(dark, accent_color(a, adaptive))
+    match a.style {
+        UiStyle::Calm => Palette::calm(dark),
+        UiStyle::Material3 => Palette::material3(dark, accent_color(a, adaptive)),
+        UiStyle::LiquidGlass => Palette::new(dark, accent_color(a, adaptive)),
     }
 }
 
@@ -434,7 +651,7 @@ pub fn palette(a: &Appearance, os_dark: bool, adaptive: Option<(u8, u8, u8)>) ->
 pub fn panel_material(style: UiStyle, pal: &Palette) -> Material {
     match style {
         UiStyle::LiquidGlass => Material::THICK,
-        UiStyle::Calm => flat_material(pal.surface_raised),
+        UiStyle::Calm | UiStyle::Material3 => flat_material(pal.surface_raised),
     }
 }
 
@@ -479,6 +696,10 @@ pub fn backdrop(p: &Palette) -> (Color, Color) {
         } else {
             (Color::hex(0xF9_F8F5), Color::hex(0xF3_F1EC))
         };
+    }
+    if p.flat {
+        // Material 3: the canvas is the surface role itself, flat.
+        return (p.surface, p.surface);
     }
     if p.dark {
         (Color::gray(0.12), Color::gray(0.06))
@@ -552,6 +773,9 @@ mod tests {
         for dark in [false, true] {
             for accent in accents() {
                 check(&Palette::new(dark, accent));
+                // Material 3 derives its roles from the accent as a seed;
+                // every seed must still meet the same floors.
+                check(&Palette::material3(dark, accent));
             }
             // Calm has its own fixed palette; it must meet the same floors.
             check(&Palette::calm(dark));

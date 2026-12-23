@@ -132,6 +132,31 @@ impl StreamBuffer {
         st.total.map(|t| t.saturating_sub(st.playhead))
     }
 
+    /// Keep a fully downloaded stream as the cached `.mp4`, so a replay
+    /// starts from disk. `Ok(None)` when the stream has holes or died.
+    pub fn persist(&self) -> std::io::Result<Option<PathBuf>> {
+        let total = {
+            let st = self.lock();
+            match st.total {
+                Some(t)
+                    if st.status == BufferStatus::Complete
+                        && contiguous_end(&st.ranges, 0) >= t =>
+                {
+                    t
+                }
+                _ => return Ok(None),
+            }
+        };
+        let part = self.spool_path.with_extension("mp4.promote");
+        let dest = self.spool_path.with_extension("mp4");
+        if std::fs::copy(&self.spool_path, &part)? != total {
+            std::fs::remove_file(&part)?;
+            return Ok(None);
+        }
+        std::fs::rename(&part, &dest)?;
+        Ok(Some(dest))
+    }
+
     /// Stop the fetcher and let waiting readers return EOF.
     pub fn abort(&self) {
         let mut st = self.lock();
@@ -377,10 +402,15 @@ impl Fetcher {
         }
         if let Some(total) = st.total {
             if st.fetch_pos >= total {
-                st.status = BufferStatus::Complete;
-                drop(st);
-                self.shared.cv.notify_all();
-                return None;
+                // The tail is in, but a forward seek may have left a hole.
+                let gap = contiguous_end(&st.ranges, 0);
+                if gap >= total {
+                    st.status = BufferStatus::Complete;
+                    drop(st);
+                    self.shared.cv.notify_all();
+                    return None;
+                }
+                st.fetch_pos = gap;
             }
         }
         if st.fetch_pos > st.playhead.saturating_add(max_ahead) {
@@ -428,7 +458,7 @@ impl Fetcher {
         st.ranges.insert(start, end);
         st.fetch_pos = st.fetch_pos.max(task.start + len);
         if let Some(total) = st.total {
-            if st.fetch_pos >= total {
+            if contiguous_end(&st.ranges, 0) >= total {
                 st.status = BufferStatus::Complete;
             }
         }
@@ -497,6 +527,28 @@ mod tests {
         let task = fetcher.next_task(u64::MAX).expect("task available");
         let take = (bytes.len() as u64).min(task.len()) as usize;
         fetcher.write(task, &bytes[..take]).unwrap();
+    }
+
+    #[test]
+    fn hole_left_by_forward_seek_is_refilled_before_complete() {
+        let path = temp_spool("hole-refill");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        let buf = StreamBuffer::create(path.clone()).unwrap();
+        let mut fetcher = Fetcher::open(&buf).unwrap();
+        let chunk = vec![7u8; CHUNK as usize];
+        fetcher.set_total(3 * CHUNK);
+        feed(&mut fetcher, &chunk);
+        let mut reader = buf.reader().unwrap();
+        reader.seek(SeekFrom::Start(2 * CHUNK)).unwrap();
+        feed(&mut fetcher, &chunk);
+        assert_ne!(buf.status(), BufferStatus::Complete);
+        assert!(buf.persist().unwrap().is_none());
+        let task = fetcher.next_task(u64::MAX).expect("gap task");
+        assert_eq!(task.start, CHUNK);
+        fetcher.write(task, &chunk).unwrap();
+        assert_eq!(buf.status(), BufferStatus::Complete);
+        assert!(buf.persist().unwrap().is_some());
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
     #[test]

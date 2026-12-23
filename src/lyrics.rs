@@ -395,9 +395,11 @@ impl OopyloApp {
             pal.text_primary
         };
         let pad = 26.0;
+        // Never wider than the column (the 140pt floor used to win on
+        // narrow windows and push the art past the window edge).
         let art = (area.width() - pad * 2.0)
-            .min(area.height() * 0.40)
-            .clamp(140.0, 360.0);
+            .clamp(48.0, 360.0)
+            .min((area.height() * 0.40).max(48.0));
         let art_rect = rect(
             area.center().x - art / 2.0,
             // Center the art+metadata block in the column instead of pinning

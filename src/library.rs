@@ -199,6 +199,33 @@ impl Default for Library {
     }
 }
 
+/// Case-insensitive substring test without allocating: ASCII needles scan
+/// windows with per-byte ASCII folding; anything else falls back to a
+/// lowercased copy. `needle` must already be lowercase.
+fn contains_fold(hay: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    if !needle.is_ascii() {
+        return hay.to_lowercase().contains(needle);
+    }
+    let h = hay.as_bytes();
+    let n = needle.as_bytes();
+    if h.len() < n.len() {
+        return false;
+    }
+    for i in 0..=h.len() - n.len() {
+        if h[i..i + n.len()]
+            .iter()
+            .zip(n)
+            .all(|(a, b)| a.to_ascii_lowercase() == *b)
+        {
+            return true;
+        }
+    }
+    false
+}
+
 impl Library {
     /// Load the library. Returns it plus a human-readable notice when a
     /// damaged file was preserved and/or a backup was restored.
@@ -290,8 +317,10 @@ impl Library {
             if out.len() >= 12 || seen.contains(&t.video_id) {
                 return;
             }
-            let hay = format!("{} {}", t.title.to_lowercase(), t.artist.to_lowercase());
-            if hay.contains(&q) {
+            // Allocation-free for ASCII needles (the common case): the
+            // old code built a lowercased "title artist" String per track
+            // on EVERY keystroke.
+            if contains_fold(&t.title, &q) || contains_fold(&t.artist, &q) {
                 seen.insert(t.video_id.clone());
                 out.push(t.clone());
             }

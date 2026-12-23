@@ -254,15 +254,12 @@ mod tests {
     /// The bar floats centered at its 860pt cap on wide windows and fills
     /// narrow columns inside the content area.
     #[test]
-    fn player_width_follows_column() {
+    fn player_spans_the_content_column() {
         let wide = layout_at(1440.0, 800.0, "hidden");
-        assert!(wide.player_rect.width() <= 860.01);
-        assert!(
-            (wide.player_rect.center().x - wide.content.center().x).abs() < 0.01,
-            "player centered in the content column"
-        );
+        assert!((wide.player_rect.width() - wide.content.width()).abs() < 0.01);
+        assert!((wide.player_rect.min.x - wide.content.min.x).abs() < 0.01);
         let narrow = layout_at(900.0, 720.0, "full");
-        assert!(narrow.player_rect.width() < 700.0);
+        assert!((narrow.player_rect.width() - narrow.content.width()).abs() < 0.01);
         assert!(narrow.player_rect.width() >= 120.0);
     }
 }

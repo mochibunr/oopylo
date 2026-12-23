@@ -4,8 +4,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use innertube_rs::{
-    FormatFilter, FormatType, Innertube, MusicResponsiveListItemNode, MusicSearchFilter,
-    MusicTrackItem, NodeListExt, PlaylistPanelVideoNode, QualityPreference,
+    FormatFilter, FormatType, Innertube, MusicHomeItem, MusicResponsiveListItemNode,
+    MusicSearchFilter, MusicTrackItem, NodeListExt, PlaylistPanelVideoNode, QualityPreference,
+    SessionOptions,
 };
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 
@@ -47,6 +48,15 @@ pub enum Command {
     Lyrics(TrackItem, Vec<crate::settings::LyricsProvider>),
     /// Warm the stream-URL cache for a likely next track (no audio work).
     Prefetch(TrackItem),
+    /// Country charts for Home ("Popular in <region>"): the source's
+    /// explore/charts page as served for the session's region.
+    Explore,
+    /// The YouTube Music Home feed (what EchoMusic's Home shows):
+    /// region/account-localized shelves of tracks, albums, artists and
+    /// playlists.
+    HomeFeed,
+    /// Append the next page of the Home feed.
+    HomeFeedMore(String),
     /// Fetch songs related to the currently playing track for Smart Queue.
     /// `round` rotates the batch so replaying the same song yields a
     /// different set of additions each time; `taste` is the user's strongest
@@ -134,6 +144,16 @@ pub enum Event {
         for_video_id: String,
         tracks: Vec<TrackItem>,
     },
+    /// Country charts (top songs for the session region) for Home.
+    ExploreResults(Vec<TrackItem>),
+    /// A page of the YouTube Music Home feed. `append` distinguishes the
+    /// "Show more" continuation from a fresh load.
+    HomeFeedDone {
+        shelves: Vec<HomeShelf>,
+        continuation: Option<String>,
+        append: bool,
+    },
+    HomeFeedFailed(String),
     LyricsReady {
         video_id: String,
         data: Option<LyricsData>,
@@ -381,7 +401,9 @@ async fn resolve_stream_url(
     // ranges beyond 1 MiB return 403 on the music-client URL.
     let started = Instant::now();
     let url = match yt.get_stream_url(video_id, &audio_filter()).await {
-        Ok(u) => u,
+        Ok(u) if !yt_dlp_stream_url_available() || stream_url_answers(&u).await => u,
+        // Refused on the first byte: prefer yt-dlp's URL when it has one.
+        Ok(u) => yt_dlp_stream_url(video_id).await.unwrap_or(u),
         Err(e) => match yt_dlp_stream_url(video_id).await {
             Some(u) => {
                 logging::audio_always(format!("innertube resolve failed ({e}); using yt-dlp"));
@@ -401,6 +423,16 @@ async fn resolve_stream_url(
         started.elapsed().as_millis()
     ));
     Ok(url)
+}
+
+async fn stream_url_answers(url: &str) -> bool {
+    stream_client()
+        .get(url)
+        .header("Range", "bytes=0-0")
+        .timeout(Duration::from_secs(6))
+        .send()
+        .await
+        .is_ok_and(|r| r.status().is_success())
 }
 
 /// Signed stream URLs carry `expire=<unix seconds>`. Log only that value,
@@ -463,6 +495,8 @@ async fn fetch_stream(
     // server that keeps serving a few bytes between 403s would otherwise
     // reset `failures` forever and the UI could sit in "Reconnecting…".
     let mut reconnects = 0u32;
+    // A fresh URL may point at a different encoding; never cache a splice.
+    let mut reresolved = false;
     let client = stream_client();
     loop {
         let Some(task) = fetcher.next_task(max_ahead_bytes()) else {
@@ -529,6 +563,7 @@ async fn fetch_stream(
                             break;
                         }
                         fetcher.set_reconnecting();
+                        reresolved = true;
                         // Drop the stale entry so the re-resolve really hits the network.
                         if let Ok(mut c) = url_cache.lock() {
                             c.remove(&video_id);
@@ -608,6 +643,17 @@ async fn fetch_stream(
             }
         }
     }
+    if !reresolved {
+        match buffer.persist() {
+            Ok(Some(path)) => {
+                if let Some(dir) = path.parent() {
+                    enforce_cache_cap(dir, &path);
+                }
+            }
+            Ok(None) => {}
+            Err(e) => logging::audio_always(format!("could not cache stream: {e}")),
+        }
+    }
     logging::audio_always("stream fetcher stopped");
 }
 
@@ -663,6 +709,12 @@ async fn download_track(
             if status.as_u16() == 416 && offset > 0 {
                 break;
             }
+            if status.as_u16() == 200 && offset > 0 {
+                // Range ignored: appending would corrupt the file.
+                last_err = format!("range ignored at byte {offset}");
+                failed = true;
+                break;
+            }
             if !status.is_success() && status.as_u16() != 206 {
                 if matches!(status.as_u16(), 401 | 403 | 410) {
                     if let Ok(mut c) = url_cache.lock() {
@@ -686,7 +738,7 @@ async fn download_track(
                         downloaded: offset,
                         total,
                     });
-                    if total.is_some_and(|t| offset >= t) {
+                    if status.as_u16() == 200 || total.is_some_and(|t| offset >= t) {
                         break;
                     }
                 }
@@ -699,6 +751,12 @@ async fn download_track(
             }
         }
         drop(out);
+        if total.is_some_and(|t| offset < t) {
+            if !failed {
+                last_err = format!("download truncated at byte {offset}");
+            }
+            failed = true;
+        }
         if !failed && offset > 1024 {
             std::fs::rename(&part, &file).map_err(|e| format!("cache rename: {e}"))?;
             enforce_cache_cap(cache_dir, &file);
@@ -725,6 +783,128 @@ async fn download_track(
         }
     }
     Err(format!("stream download failed: {last_err}"))
+}
+
+/// A remote playlist card from the Home feed (not the local library type).
+#[derive(Clone, Debug)]
+pub struct HomePlaylist {
+    pub browse_id: String,
+    pub title: String,
+    pub author: Option<String>,
+    pub track_count: Option<u32>,
+    pub thumbnail: Option<String>,
+}
+
+/// One mixed card of the YouTube Music Home feed.
+#[derive(Clone, Debug)]
+pub enum HomeItem {
+    Track(TrackItem),
+    Album(crate::track::AlbumRef),
+    Artist(crate::track::ArtistRef),
+    Playlist(HomePlaylist),
+}
+
+impl HomeItem {
+    /// Stable artwork cache key: the video id for songs, the browse id
+    /// for the card types.
+    pub fn art_key(&self) -> &str {
+        match self {
+            HomeItem::Track(t) => &t.video_id,
+            HomeItem::Album(a) => &a.browse_id,
+            HomeItem::Artist(a) => &a.browse_id,
+            HomeItem::Playlist(p) => &p.browse_id,
+        }
+    }
+
+    pub fn thumbnail(&self) -> Option<&str> {
+        match self {
+            HomeItem::Track(t) => t.artwork.as_deref(),
+            HomeItem::Album(a) => a.thumbnail.as_deref(),
+            HomeItem::Artist(a) => a.thumbnail.as_deref(),
+            HomeItem::Playlist(p) => p.thumbnail.as_deref(),
+        }
+    }
+
+    pub fn title(&self) -> &str {
+        match self {
+            HomeItem::Track(t) => &t.title,
+            HomeItem::Album(a) => &a.title,
+            HomeItem::Artist(a) => &a.name,
+            HomeItem::Playlist(p) => &p.title,
+        }
+    }
+
+    /// The second card line (what the card is).
+    pub fn subtitle(&self) -> String {
+        match self {
+            HomeItem::Track(t) => t.artist.clone(),
+            HomeItem::Album(a) => a.artist.clone().unwrap_or_else(|| "Album".to_string()),
+            HomeItem::Artist(a) => a
+                .subscribers
+                .clone()
+                .unwrap_or_else(|| "Artist".to_string()),
+            HomeItem::Playlist(p) => {
+                let mut s = p.author.clone().unwrap_or_else(|| "Playlist".to_string());
+                if let Some(n) = p.track_count {
+                    s.push_str(&format!(" · {n} songs"));
+                }
+                s
+            }
+        }
+    }
+}
+
+/// One titled row of Home cards.
+#[derive(Clone, Debug)]
+pub struct HomeShelf {
+    pub title: String,
+    pub items: Vec<HomeItem>,
+}
+
+/// Map the source's mixed home shelves into our boundary types,
+/// dropping empty shelves (they would render as bare headers).
+fn map_home_shelves(shelves: Vec<innertube_rs::MusicShelf>) -> Vec<HomeShelf> {
+    shelves
+        .into_iter()
+        .filter_map(|s| {
+            let items: Vec<HomeItem> = s
+                .items
+                .into_iter()
+                .map(|i| match i {
+                    MusicHomeItem::Track(t) => HomeItem::Track(track_from_item(&t)),
+                    MusicHomeItem::Album(a) => HomeItem::Album(crate::track::AlbumRef {
+                        browse_id: a.browse_id,
+                        title: a.title,
+                        artist: a.artist,
+                        year: a.year,
+                        thumbnail: a.thumbnail,
+                        track_count: a.track_count,
+                    }),
+                    MusicHomeItem::Artist(a) => HomeItem::Artist(crate::track::ArtistRef {
+                        browse_id: a.browse_id,
+                        name: a.name,
+                        subscribers: a.subscribers,
+                        thumbnail: a.thumbnail,
+                    }),
+                    MusicHomeItem::Playlist(p) => HomeItem::Playlist(HomePlaylist {
+                        browse_id: p.browse_id,
+                        title: p.title,
+                        author: p.author,
+                        track_count: p.track_count,
+                        thumbnail: p.thumbnail,
+                    }),
+                })
+                .collect();
+            if items.is_empty() {
+                None
+            } else {
+                Some(HomeShelf {
+                    title: s.title,
+                    items,
+                })
+            }
+        })
+        .collect()
 }
 
 /// One provider track (songs search, album/artist pages, related) into our
@@ -1138,7 +1318,14 @@ fn artwork_url(track: &TrackItem) -> String {
 /// Download + decode + downscale a thumbnail to `size`x`size` RGBA. None
 /// on any failure.
 async fn fetch_artwork(yt: &Innertube, url: &str, size: u32) -> Option<(u32, u32, Vec<u8>)> {
-    let resp = yt.session.http_client.get(url).send().await.ok()?;
+    let resp = yt
+        .session
+        .http_client
+        .get(url)
+        .timeout(Duration::from_secs(15))
+        .send()
+        .await
+        .ok()?;
     if !resp.status().is_success() {
         return None;
     }
@@ -1148,7 +1335,7 @@ async fn fetch_artwork(yt: &Innertube, url: &str, size: u32) -> Option<(u32, u32
         .ok()?
         .decode()
         .ok()?;
-    let img = img.resize_exact(size, size, image::imageops::FilterType::Triangle);
+    let img = img.resize_to_fill(size, size, image::imageops::FilterType::Triangle);
     let rgba = img.to_rgba8();
     let (w, h) = (rgba.width(), rgba.height());
     Some((w, h, rgba.into_raw()))
@@ -1332,6 +1519,8 @@ fn parse_lrc(text: &str) -> Vec<LyricLine> {
 // first one with word timings wins; line-synced/plain results are kept as
 // a fallback. All sources are free and keyless (DEC-0027).
 
+mod sources;
+
 const LYRICS_UA: &str = "oopylo/0.1 (personal music client)";
 const LYRICS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
@@ -1478,9 +1667,29 @@ async fn fetch_lrclib(client: &reqwest::Client, track: &TrackItem) -> Option<Lyr
             params.push(("duration", dur_string.as_str()));
         }
     }
+    let exact = lrclib_json(client, "https://lrclib.net/api/get", &params).await;
+    if let Some(data) = exact.as_ref().and_then(lrclib_record) {
+        return Some(data);
+    }
+    // `/api/get` needs the duration within 2 s, so another upload of the
+    // same song often misses. Search, then check the match ourselves.
+    let query = [
+        ("track_name", track.title.as_str()),
+        ("artist_name", track.artist.as_str()),
+    ];
+    let found = lrclib_json(client, "https://lrclib.net/api/search", &query).await?;
+    let records = found.as_array()?;
+    lrclib_pick(records, track).and_then(lrclib_record)
+}
+
+async fn lrclib_json(
+    client: &reqwest::Client,
+    url: &str,
+    params: &[(&str, &str)],
+) -> Option<serde_json::Value> {
     let resp = client
-        .get("https://lrclib.net/api/get")
-        .query(&params)
+        .get(url)
+        .query(params)
         .header("User-Agent", LYRICS_UA)
         .timeout(LYRICS_TIMEOUT)
         .send()
@@ -1490,7 +1699,38 @@ async fn fetch_lrclib(client: &reqwest::Client, track: &TrackItem) -> Option<Lyr
         return None;
     }
     let bytes = resp.bytes().await.ok()?;
-    let v: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+/// Best search hit: same title and artist, length within 3 s (timed lines
+/// from a longer or shorter cut would drift), synced lyrics preferred.
+fn lrclib_pick<'a>(
+    records: &'a [serde_json::Value],
+    track: &TrackItem,
+) -> Option<&'a serde_json::Value> {
+    let text = |v: &serde_json::Value, key: &str| {
+        v.get(key)
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string()
+    };
+    records
+        .iter()
+        .filter(|v| {
+            names_overlap(&track.title, &text(v, "trackName"))
+                && artists_overlap(&track.artist, &text(v, "artistName"))
+        })
+        .filter(|v| match track.duration_secs {
+            Some(want) => v
+                .get("duration")
+                .and_then(|d| d.as_f64())
+                .is_some_and(|d| (d - want as f64).abs() <= 3.0),
+            None => true,
+        })
+        .min_by_key(|v| text(v, "syncedLyrics").is_empty())
+}
+
+fn lrclib_record(v: &serde_json::Value) -> Option<LyricsData> {
     if v.get("instrumental").and_then(|x| x.as_bool()) == Some(true) {
         return Some(LyricsData::Instrumental);
     }
@@ -1691,6 +1931,9 @@ async fn fetch_lyrics(
 ) -> Option<LyricsData> {
     use crate::settings::LyricsProvider;
     let client = &yt.session.http_client;
+    let mut cleaned = track.clone();
+    cleaned.title = sources::clean_title(&track.title);
+    let track = &cleaned;
     let order: Vec<LyricsProvider> = if order.is_empty() {
         LyricsProvider::ALL.to_vec()
     } else {
@@ -1702,6 +1945,10 @@ async fn fetch_lyrics(
             LyricsProvider::Lrclib => fetch_lrclib(client, track).await,
             LyricsProvider::Lastwave => fetch_lastwave(client, track).await,
             LyricsProvider::Amll => fetch_amll(client, track).await,
+            LyricsProvider::BetterLyrics => sources::fetch_better_lyrics(client, track).await,
+            LyricsProvider::Unison => sources::fetch_unison(client, track).await,
+            LyricsProvider::LyricsPlus => sources::fetch_lyrics_plus(client, track).await,
+            LyricsProvider::Kugou => sources::fetch_kugou(client, track).await,
             LyricsProvider::YtMusic => fetch_ytmusic(yt, track).await,
         };
         if let Some(data) = data {
@@ -1762,7 +2009,7 @@ pub(crate) fn parse_downloaded_lyrics(text: &str) -> LyricsData {
     LyricsData::Plain(text.to_string())
 }
 
-pub fn spawn(cache_dir: PathBuf, downloads_dir: PathBuf) -> ProviderHandle {
+pub fn spawn(cache_dir: PathBuf, downloads_dir: PathBuf, region: String) -> ProviderHandle {
     cleanup_stale_spools(&cache_dir);
     YT_DLP_AVAILABLE.store(find_yt_dlp(), Ordering::Relaxed);
     let (cmd_tx, mut cmd_rx) = unbounded_channel::<Command>();
@@ -1776,7 +2023,15 @@ pub fn spawn(cache_dir: PathBuf, downloads_dir: PathBuf) -> ProviderHandle {
             Err(_) => return,
         };
         runtime.block_on(async move {
-            let yt = match Innertube::new().await {
+            // The session's country (YouTube `GL`, like Echo's client):
+            // search, radio and the explore charts then follow the user's
+            // region instead of the US default.
+            let yt = match Innertube::with_options(SessionOptions {
+                location: Some(region.clone()),
+                ..Default::default()
+            })
+            .await
+            {
                 Ok(c) => c,
                 Err(e) => {
                     let _ = ev_tx.send(Event::Failed(format!("Provider init failed: {e}")));
@@ -2143,6 +2398,47 @@ pub fn spawn(cache_dir: PathBuf, downloads_dir: PathBuf) -> ProviderHandle {
                             // a failure is silent (the real open retries).
                             let source_id = effective_id(&overrides, &track.video_id);
                             let _ = resolve_stream_url(&yt, &source_id, &url_cache).await;
+                        }
+                        Command::Explore => {
+                            // Country charts: the explore page is served for
+                            // the session's region (GL), so its top songs are
+                            // what that country listens to. A failure is an
+                            // empty shelf, never an error page.
+                            let tracks = match yt.music().get_explore().await {
+                                Ok(x) => x.top_songs.iter().map(track_from_item).collect(),
+                                Err(_) => Vec::new(),
+                            };
+                            let _ = ev.send(Event::ExploreResults(tracks));
+                        }
+                        Command::HomeFeed => {
+                            // Same source page Echo's Home browses
+                            // (FEmusic_home), localized by the session region.
+                            match yt.music().get_home().await {
+                                Ok(f) => {
+                                    let _ = ev.send(Event::HomeFeedDone {
+                                        shelves: map_home_shelves(f.shelves),
+                                        continuation: f.continuation_token,
+                                        append: false,
+                                    });
+                                }
+                                Err(e) => {
+                                    let _ = ev.send(Event::HomeFeedFailed(format!("{e}")));
+                                }
+                            }
+                        }
+                        Command::HomeFeedMore(token) => {
+                            match yt.music().get_home_continuation(&token).await {
+                                Ok(f) => {
+                                    let _ = ev.send(Event::HomeFeedDone {
+                                        shelves: map_home_shelves(f.shelves),
+                                        continuation: f.continuation_token,
+                                        append: true,
+                                    });
+                                }
+                                Err(e) => {
+                                    let _ = ev.send(Event::HomeFeedFailed(format!("{e}")));
+                                }
+                            }
                         }
                         Command::SetOverrides(list) => {
                             if let Ok(mut map) = overrides.lock() {

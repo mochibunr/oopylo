@@ -12,12 +12,25 @@ pub enum ViewOutcome {
 }
 
 pub(crate) fn row_key(kind: RowKind, idx: usize, video_id: &str) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for b in format!("{kind:?}:{idx}:{video_id}").bytes() {
-        h ^= b as u64;
-        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    // Allocation-free FNV-1a over exactly the bytes the old
+    // `format!("{kind:?}:{idx}:{video_id}")` produced: this runs for
+    // every visible row every frame, and the format! allocated a String
+    // per row per frame.
+    struct Fnv(u64);
+    impl std::fmt::Write for Fnv {
+        fn write_str(&mut self, s: &str) -> std::fmt::Result {
+            for b in s.bytes() {
+                self.0 ^= b as u64;
+                self.0 = self.0.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+            Ok(())
+        }
     }
-    h
+    use std::fmt::Write as _;
+    let mut w = Fnv(0xcbf2_9ce4_8422_2325);
+    // Writing to a fmt::Write never allocates; the result is discarded.
+    let _ = write!(w, "{kind:?}:{idx}:{video_id}");
+    w.0
 }
 
 /// Keep a focused list row inside the viewport of `scroll_id`, using row

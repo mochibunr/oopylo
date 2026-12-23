@@ -20,6 +20,7 @@ pub const SETTINGS_TABS: &[&str] = &["Appearance", "Audio", "Lyrics", "Library",
 pub const SHORTCUTS: &[(&str, &str)] = &[
     ("Ctrl+K", "Command palette"),
     ("Space", "Play / pause"),
+    ("A", "A-B loop: start, end, off"),
     ("← / →", "Seek ∓10 s"),
     ("↑ / ↓", "Navigate list (Ctrl: volume)"),
     ("Ctrl+← / →", "Previous / next track"),
@@ -180,12 +181,18 @@ impl OopyloApp {
                 let mut style_idx = match self.settings.appearance.style {
                     crate::settings::UiStyle::LiquidGlass => 0,
                     crate::settings::UiStyle::Calm => 1,
+                    crate::settings::UiStyle::Material3 => 2,
                 };
-                if segmented_row(ui, "Style", &mut style_idx, &["Liquid Glass", "Calm"]) {
-                    self.settings.appearance.style = if style_idx == 0 {
-                        crate::settings::UiStyle::LiquidGlass
-                    } else {
-                        crate::settings::UiStyle::Calm
+                if segmented_row(
+                    ui,
+                    "Style",
+                    &mut style_idx,
+                    &["Liquid Glass", "Calm", "Material 3"],
+                ) {
+                    self.settings.appearance.style = match style_idx {
+                        0 => crate::settings::UiStyle::LiquidGlass,
+                        1 => crate::settings::UiStyle::Calm,
+                        _ => crate::settings::UiStyle::Material3,
                     };
                     *dirty = true;
                 }
@@ -193,6 +200,13 @@ impl OopyloApp {
                     ui.space(theme::SPACE_4);
                     ui.caption("Calm uses its own warm neutral palette and sage accent.");
                 } else {
+                    if self.settings.appearance.style == crate::settings::UiStyle::Material3 {
+                        ui.space(theme::SPACE_4);
+                        ui.caption(
+                            "Material 3: the accent is the seed of a tonal palette (Material You).",
+                        );
+                        ui.space(theme::SPACE_4);
+                    }
                     if toggle_row(
                         ui,
                         pal,
@@ -593,6 +607,40 @@ impl OopyloApp {
                 ) {
                     *dirty = true;
                 }
+                if toggle_row(
+                    ui,
+                    pal,
+                    "Popular in your country",
+                    Some("On: charts shelf for your region (applies on next launch)"),
+                    &mut self.settings.home.show_country,
+                ) {
+                    *dirty = true;
+                }
+                if toggle_row(
+                    ui,
+                    pal,
+                    "YouTube Music feed",
+                    Some("On: Echo-style Home shelves from the source (your region)"),
+                    &mut self.settings.home.show_ytm_feed,
+                ) {
+                    *dirty = true;
+                }
+                ui.space(theme::SPACE_8);
+                ui.label("Country");
+                ui.horizontal(|ui| {
+                    let r = ui.add(
+                        TextEdit::new(&mut self.settings.system.region)
+                            .hint("US")
+                            .width(56.0),
+                    );
+                    if r.focused {
+                        self.text_focus = true;
+                    }
+                    if r.changed() {
+                        *dirty = true;
+                    }
+                    ui.caption("Two-letter code (US, GB, ID…); applies on next launch");
+                });
                 let mut cards = self.settings.home.cards_per_shelf as f32;
                 if slider_row(ui, "Cards per shelf", &mut cards, 3.0..=6.0, Some(1.0), "") {
                     self.settings.home.cards_per_shelf = cards.round() as u32;
@@ -947,17 +995,19 @@ impl OopyloApp {
                     *dirty = true;
                 }
                 ui.space(theme::SPACE_4);
-                ui.horizontal(|ui| {
-                    for src in crate::settings::LyricsProvider::ALL {
-                        let label = format!("Add {}", src.label());
-                        if !self.settings.lyrics.providers.contains(&src)
-                            && ui.add(Button::new(&label).small()).clicked()
-                        {
-                            self.settings.lyrics.providers.push(src);
-                            *dirty = true;
+                for row in crate::settings::LyricsProvider::ALL.chunks(4) {
+                    ui.horizontal(|ui| {
+                        for &src in row {
+                            let label = format!("Add {}", src.label());
+                            if !self.settings.lyrics.providers.contains(&src)
+                                && ui.add(Button::new(&label).small()).clicked()
+                            {
+                                self.settings.lyrics.providers.push(src);
+                                *dirty = true;
+                            }
                         }
-                    }
-                });
+                    });
+                }
                 if self.settings.lyrics.providers.is_empty() {
                     ui.caption("Nothing selected: every source is used in the default order.");
                 }

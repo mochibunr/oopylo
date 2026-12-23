@@ -983,18 +983,25 @@ fn headless_player_geometry_invariants() {
     let play = app.last_play_rect.expect("play drawn");
     let sleep = app.last_sleep_rect.expect("sleep badge drawn");
     let title = app.last_title_rect.expect("title stack drawn");
-    assert!(bar.width() <= 860.01, "bar width {}", bar.width());
+    // The bar spans the content column (the reference bar is full-width),
+    // starting right of the sidebar.
+    let side = app.last_side_rect.expect("sidebar drawn");
+    let expected_w = 1400.0 - (side.max.x + 8.0) - 8.0;
     assert!(
-        bar.width() > 850.0,
-        "wide window should reach the cap: {}",
-        bar.width()
+        (bar.width() - expected_w).abs() < 0.01,
+        "bar width {} != content column {}",
+        bar.width(),
+        expected_w
+    );
+    assert!(
+        (bar.min.x - (side.max.x + 8.0)).abs() < 0.01,
+        "bar should start at the content column"
     );
     let off = (play.center().x - bar.center().x).abs();
     assert!(off <= 2.0, "play center off by {off}pt");
     assert!(!sleep.intersects(&play), "sleep badge overlaps transport");
     assert!(!sleep.intersects(&title), "sleep badge overlaps title");
     let fade = app.last_fade_rect.expect("fade drawn");
-    let side = app.last_side_rect.expect("sidebar drawn");
     assert!(
         fade.min.x >= side.max.x,
         "fade starts at {} inside sidebar ending {}",
@@ -1007,7 +1014,11 @@ fn headless_player_geometry_invariants() {
     h.settle(&mut app, 1.5);
     let bar = app.last_player_rect.expect("bar drawn");
     let retry = app.last_retry_rect.expect("retry drawn");
-    assert!(bar.height() >= 87.0, "expanded bar height {}", bar.height());
+    assert!(
+        bar.height() >= 111.0,
+        "expanded bar height {}",
+        bar.height()
+    );
     assert!(
         retry.max.y <= bar.max.y + 0.01,
         "retry at {} below bar bottom {}",

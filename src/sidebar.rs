@@ -48,6 +48,15 @@ fn nav_row(ui: &mut Ui, label: &str, selected: bool, openness: f32, highlight: b
     // Measured width, so CJK labels stop at the edge instead of clipping.
     let label_text = crate::rows::fit_text(ui, label, &style, (r.width() - 48.0).max(16.0));
     let l = ui.layout_text(&label_text, &style);
+    // Material 3 shape rule: navigation indicators are full pills (a circle
+    // in the rail), not rounded rectangles. Other styles keep the 8pt rect.
+    let indicator_corner = |h: f32| {
+        if pal.material {
+            Corner::Circular(h / 2.0)
+        } else {
+            Corner::Radius(8.0)
+        }
+    };
     let mut p = ui.painter();
     if highlight {
         // Pinned-row (Settings) selection: the same morphing highlight the
@@ -57,12 +66,12 @@ fn nav_row(ui: &mut Ui, label: &str, selected: bool, openness: f32, highlight: b
         let x = r.center().x - w / 2.0;
         p.fill(
             rect(x, r.min.y, w, r.height()),
-            Corner::Radius(8.0),
+            indicator_corner(r.height()),
             pal.accent_soft,
         );
     }
     if resp.hovered() && !selected {
-        p.fill(r, Corner::Radius(8.0), pal.hover);
+        p.fill(r, indicator_corner(r.height()), pal.hover);
     }
     // Icon position morphs between the left slot and the rail center;
     // its size grows as the panel collapses.
@@ -125,7 +134,12 @@ fn playlist_row(
     let l = ui.layout_text(&name_text, &style);
     let mut p = ui.painter();
     if resp.hovered() && !selected {
-        p.fill(r, Corner::Radius(8.0), pal.hover);
+        let corner = if pal.material {
+            Corner::Circular(r.height() / 2.0)
+        } else {
+            Corner::Radius(8.0)
+        };
+        p.fill(r, corner, pal.hover);
     }
     let art_size = 20.0 + 4.0 * compact;
     let left_cx = r.min.x + 14.0;
@@ -355,7 +369,11 @@ impl OopyloApp {
                                 let x = r.center().x - w / 2.0;
                                 ui.painter().fill(
                                     rect(x, y, w, r.height()),
-                                    Corner::Radius(8.0),
+                                    if pal.material {
+                                        Corner::Circular(r.height() / 2.0)
+                                    } else {
+                                        Corner::Radius(8.0)
+                                    },
                                     pal.accent_soft,
                                 );
                             }

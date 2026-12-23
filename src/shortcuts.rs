@@ -207,6 +207,8 @@ impl OopyloApp {
                     }
                 } else if !self.text_focus && ctx.input.take_key(Key::Char('?')) {
                     self.show_shortcuts = true;
+                } else if !ctrl && !self.text_focus && ctx.input.take_key(Key::Char('a')) {
+                    self.cycle_ab_loop();
                 } else if !self.text_focus && ctx.input.take_key(Key::Space) {
                     self.toggle_playback();
                 } else if !self.text_focus && ctx.input.take_key(Key::Right) {

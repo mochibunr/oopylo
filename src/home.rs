@@ -24,6 +24,27 @@ fn greeting(now_secs: i64) -> &'static str {
     }
 }
 
+/// Static scroll ids for the Home-feed carousels (rust-glass ids are
+/// `&'static str`); shelves beyond the last entry share one id.
+const FEED_SCROLL_IDS: [&str; 16] = [
+    "home-feed-0",
+    "home-feed-1",
+    "home-feed-2",
+    "home-feed-3",
+    "home-feed-4",
+    "home-feed-5",
+    "home-feed-6",
+    "home-feed-7",
+    "home-feed-8",
+    "home-feed-9",
+    "home-feed-10",
+    "home-feed-11",
+    "home-feed-12",
+    "home-feed-13",
+    "home-feed-14",
+    "home-feed-15",
+];
+
 /// Compact quick-access tile (56pt height): leading square art, 1-line title,
 /// circular accent Play button revealed on hover.
 fn quick_tile(
@@ -212,7 +233,13 @@ impl OopyloApp {
             },
         );
 
+        // Country charts and the YouTube Music feed count: a fresh install
+        // with an empty library still gets a personalized Home instead of
+        // the "start listening" wall.
         let has_anything = !self.home_tracks.is_empty()
+            || !self.home_country.is_empty()
+            || !self.home_feed.is_empty()
+            || self.home_feed_loading
             || !self.library.history.is_empty()
             || !self.library.playlists.is_empty();
         if !has_anything {
@@ -250,6 +277,12 @@ impl OopyloApp {
         let mut play_track: Option<TrackItem> = None;
         let mut open_playlist: Option<usize> = None;
         let mut jump_queue: Option<usize> = None;
+        // Home-feed interactions (applied after the draw).
+        let mut more_feed = false;
+        let mut retry_feed = false;
+        let mut open_album: Option<String> = None;
+        let mut open_artist: Option<String> = None;
+        let mut playlist_toast = false;
         // Enter pressed on the focused card this frame (one-shot).
         let activate = std::mem::take(&mut self.home_activate);
 
@@ -272,6 +305,85 @@ impl OopyloApp {
                 // Flat index across every focusable card, in draw order.
                 let mut card_idx = 0usize;
                 let focused = |i: usize| self.home_focus == Some(i);
+
+                // ---- YouTube Music Home feed (Echo's Home) ----
+                // Mixed shelves (songs, albums, artists, playlists) as
+                // horizontal carousels, exactly like EchoMusic's browse
+                // sections, then a "Show more" continuation. Region- and
+                // account-localized by the provider session.
+                if self.settings.home.show_ytm_feed {
+                    if self.home_feed_loading && self.home_feed.is_empty() {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label("Loading your Home feed…");
+                        });
+                        ui.space(theme::SPACE_8);
+                    }
+                    if self.home_feed_error.is_some() {
+                        ui.horizontal(|ui| {
+                            ui.label("The Home feed could not load.");
+                            if ui.add(Button::new("Retry").small()).clicked() {
+                                retry_feed = true;
+                            }
+                        });
+                        ui.space(theme::SPACE_8);
+                    }
+                    let feed_card_w = 150.0f32;
+                    let feed_card_h = 10.0 + (feed_card_w - 20.0) + 8.0 + 38.0 + 10.0;
+                    for (si, shelf) in self.home_feed.iter().enumerate() {
+                        section_header(ui, &pal, &shelf.title, |_| {});
+                        let sid = FEED_SCROLL_IDS[si.min(FEED_SCROLL_IDS.len() - 1)];
+                        ScrollArea::horizontal()
+                            .id(sid)
+                            .height(feed_card_h)
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    for item in &shelf.items {
+                                        let art = self.artwork.get(item.art_key()).copied();
+                                        let sub = item.subtitle();
+                                        let resp = media_card(
+                                            ui,
+                                            &pal,
+                                            art,
+                                            item.title(),
+                                            &sub,
+                                            feed_card_w,
+                                            false,
+                                        );
+                                        if resp.clicked() {
+                                            match item {
+                                                crate::provider::HomeItem::Track(t) => {
+                                                    play_track = Some(t.clone())
+                                                }
+                                                crate::provider::HomeItem::Album(a) => {
+                                                    open_album = Some(a.browse_id.clone())
+                                                }
+                                                crate::provider::HomeItem::Artist(a) => {
+                                                    open_artist = Some(a.browse_id.clone())
+                                                }
+                                                crate::provider::HomeItem::Playlist(_) => {
+                                                    playlist_toast = true
+                                                }
+                                            }
+                                        }
+                                        ui.space(theme::SPACE_8);
+                                    }
+                                });
+                            });
+                        ui.space(theme::SPACE_8);
+                    }
+                    if self.home_feed_token.is_some() {
+                        if self.home_feed_loading {
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                ui.caption("Loading more…");
+                            });
+                        } else if ui.add(Button::new("Show more").small()).clicked() {
+                            more_feed = true;
+                        }
+                        ui.space(theme::SPACE_8);
+                    }
+                }
 
                 // ---- Quick-access tile grid (2×3 or 3×2) ----
                 // Shortcuts to what you are doing: the queue first, then your
@@ -369,6 +481,35 @@ impl OopyloApp {
                     }
                 }
 
+                // ---- Popular in <region> shelf (country charts) ----
+                // The source serves its charts for the session's country
+                // (settings.system.region -> YouTube GL), so this is what
+                // the user's country listens to, not a global list.
+                if self.settings.home.show_country && !self.home_country.is_empty() {
+                    let region = self.settings.system.region.clone();
+                    section_header(ui, &pal, &format!("Popular in {region}"), |_| {});
+                    let picks: Vec<TrackItem> =
+                        self.home_country.iter().take(shelf_n).cloned().collect();
+                    for chunk in picks.chunks(cols) {
+                        ui.horizontal(|ui| {
+                            for (idx, t) in chunk.iter().enumerate() {
+                                if idx > 0 {
+                                    ui.space(card_gap);
+                                }
+                                let is_focused = focused(card_idx);
+                                let art = self.artwork.get(&t.video_id).copied();
+                                let resp = media_card(
+                                    ui, &pal, art, &t.title, &t.artist, card_w, is_focused,
+                                );
+                                if resp.clicked() || (activate && is_focused) {
+                                    play_track = Some(t.clone());
+                                }
+                                card_idx += 1;
+                            }
+                        });
+                    }
+                }
+
                 // ---- Because you like <artist> shelves ----
                 if self.settings.home.show_made_for_you {
                     for (artist, tracks) in &self.home_because {
@@ -441,6 +582,29 @@ impl OopyloApp {
             // New seed for the weighted sample: same preferences, new order.
             self.home_seed_nonce = self.home_seed_nonce.wrapping_add(1);
             self.home_key = None;
+        }
+        if more_feed {
+            if let Some(token) = self.home_feed_token.clone() {
+                self.home_feed_loading = true;
+                let _ = self
+                    .provider
+                    .cmd
+                    .send(crate::provider::Command::HomeFeedMore(token));
+            }
+        }
+        if retry_feed {
+            self.home_feed_loading = true;
+            self.home_feed_error = None;
+            let _ = self.provider.cmd.send(crate::provider::Command::HomeFeed);
+        }
+        if let Some(id) = open_album {
+            self.open_album_page(&id);
+        }
+        if let Some(id) = open_artist {
+            self.open_artist_page(&id);
+        }
+        if playlist_toast {
+            self.pending_toast = Some("Remote playlist pages aren't supported yet".to_string());
         }
         if let Some(qi) = jump_queue {
             // Same semantics as picking a queue row: anchor, then play.
