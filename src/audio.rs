@@ -24,9 +24,7 @@ use crate::logging;
 use crate::stream::{BufferStatus, StreamBuffer};
 
 /// Runs seeks in order; while one is waiting, only the newest is kept.
-fn spawn_seek_worker(
-    pending: Arc<AtomicU64>,
-) -> std::sync::mpsc::Sender<(Arc<Player>, Duration)> {
+fn spawn_seek_worker(pending: Arc<AtomicU64>) -> std::sync::mpsc::Sender<(Arc<Player>, Duration)> {
     let (tx, rx) = std::sync::mpsc::channel::<(Arc<Player>, Duration)>();
     std::thread::spawn(move || {
         while let Ok(mut job) = rx.recv() {

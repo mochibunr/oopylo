@@ -181,7 +181,12 @@ pub(super) async fn fetch_kugou(client: &reqwest::Client, track: &TrackItem) -> 
         let found = get_json(
             client,
             "https://lyrics.kugou.com/search",
-            &[("ver", "1"), ("man", "yes"), ("client", "pc"), ("hash", hash)],
+            &[
+                ("ver", "1"),
+                ("man", "yes"),
+                ("client", "pc"),
+                ("hash", hash),
+            ],
         )
         .await?;
         let Some(candidate) = found
@@ -285,8 +290,8 @@ fn parse_krc(text: &str) -> Vec<LyricLine> {
             .collect();
         let line: String = words.iter().map(|w| w.text.as_str()).collect();
         // KuGou opens with "title - artist" and "role: name" credit lines.
-        let credit = out.is_empty()
-            && (line.contains(':') || line.contains('：') || line.contains(" - "));
+        let credit =
+            out.is_empty() && (line.contains(':') || line.contains('：') || line.contains(" - "));
         if !line.trim().is_empty() && !credit {
             out.push(LyricLine {
                 start: start / 1000.0,
