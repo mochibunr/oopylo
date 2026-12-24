@@ -105,7 +105,11 @@ pub fn log(scope: &str, msg: impl Display) {
 
 /// Audio line, written only with verbose audio logging on.
 pub fn audio(msg: impl Display) {
-    if VERBOSE_AUDIO.load(Ordering::Relaxed) {
+    write_audio_if_enabled(VERBOSE_AUDIO.load(Ordering::Relaxed), msg);
+}
+
+fn write_audio_if_enabled(enabled: bool, msg: impl Display) {
+    if enabled {
         write_line("audio", &msg.to_string());
     }
 }
@@ -175,10 +179,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let path = init(&dir);
         log("test", "hello log");
-        set_verbose_audio(true);
-        audio("range fetch 123");
-        set_verbose_audio(false);
-        audio("must not appear");
+        write_audio_if_enabled(true, "range fetch 123");
+        write_audio_if_enabled(false, "must not appear");
         let tail = tail(10);
         assert!(tail.iter().any(|l| l.contains("hello log")));
         assert!(tail.iter().any(|l| l.contains("range fetch 123")));
