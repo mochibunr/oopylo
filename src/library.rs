@@ -180,6 +180,63 @@ pub(crate) fn preserve_corrupt(path: &Path) -> Option<PathBuf> {
     std::fs::rename(path, &target).ok().map(|_| target)
 }
 
+/// Load a JSON store, trying its last good save when the primary file is
+/// missing, unreadable, or damaged. A damaged primary is kept under a unique
+/// name before recovery so a later save cannot overwrite it.
+pub(crate) fn load_json_with_backup<T>(
+    path: &Path,
+    label: &str,
+    fallback: &str,
+) -> (T, Option<String>)
+where
+    T: serde::de::DeserializeOwned + Default,
+{
+    let mut notice = None;
+    match std::fs::read(path) {
+        Ok(bytes) => match serde_json::from_slice(&bytes) {
+            Ok(value) => return (value, None),
+            Err(_) => {
+                let mut damaged = format!("{label} file was damaged");
+                if let Some(corrupt) = preserve_corrupt(path) {
+                    damaged.push_str(&format!("; saved as {}", corrupt.display()));
+                }
+                notice = Some(damaged);
+            }
+        },
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => notice = Some(format!("Could not read {label} file: {error}")),
+    }
+
+    let backup = path.with_extension("json.bak");
+    match std::fs::read(&backup) {
+        Ok(bytes) => match serde_json::from_slice(&bytes) {
+            Ok(value) => {
+                let prefix = notice.unwrap_or_else(|| format!("{label} file was missing"));
+                (value, Some(format!("{prefix}; restored from the backup")))
+            }
+            Err(_) => {
+                let prefix = notice.unwrap_or_else(|| format!("{label} backup was damaged"));
+                (
+                    T::default(),
+                    Some(format!("{prefix}; backup file was damaged; {fallback}")),
+                )
+            }
+        },
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            (T::default(), notice.map(|n| format!("{n}; {fallback}")))
+        }
+        Err(error) => {
+            let prefix = notice.unwrap_or_else(|| format!("{label} file was missing"));
+            (
+                T::default(),
+                Some(format!(
+                    "{prefix}; could not read backup: {error}; {fallback}"
+                )),
+            )
+        }
+    }
+}
+
 impl Default for Library {
     fn default() -> Self {
         Self {
@@ -231,31 +288,11 @@ impl Library {
     /// damaged file was preserved and/or a backup was restored.
     ///
     /// A damaged file is moved to `library.corrupt-<stamp>.json` (a
-    /// unique name that later saves can never overwrite - the old code
-    /// parked it in `.bak`, which every save replaced), then the last
-    /// good `.bak` is tried before falling back to an empty library.
+    /// unique name that later saves can never overwrite), then the last
+    /// good `.bak` is tried before falling back to an empty library. The
+    /// backup is also tried if the primary file is missing or unreadable.
     pub fn load(path: &Path) -> (Self, Option<String>) {
-        let Ok(text) = std::fs::read_to_string(path) else {
-            return (Self::default(), None);
-        };
-        match serde_json::from_str(&text) {
-            Ok(lib) => (lib, None),
-            Err(_) => {
-                let mut notice = "Library file was damaged".to_string();
-                if let Some(corrupt) = preserve_corrupt(path) {
-                    notice.push_str(&format!("; saved as {}", corrupt.display()));
-                }
-                let bak = path.with_extension("json.bak");
-                if let Ok(bak_text) = std::fs::read_to_string(&bak) {
-                    if let Ok(lib) = serde_json::from_str(&bak_text) {
-                        notice.push_str(" and restored from the backup");
-                        return (lib, Some(notice));
-                    }
-                }
-                notice.push_str("; starting empty");
-                (Self::default(), Some(notice))
-            }
-        }
+        load_json_with_backup(path, "Library", "starting empty")
     }
 
     /// Atomic-ish save: back up the current file to .bak, write temp file
@@ -820,6 +857,57 @@ mod tests {
         let (loaded, notice) = Library::load(&path);
         assert_eq!(loaded.queue.len(), 1, "backup content restored");
         assert!(notice.unwrap_or_default().contains("backup"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn missing_library_restores_from_backup() {
+        let dir =
+            std::env::temp_dir().join(format!("oopylo-library-missing-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("library.json");
+        let backup = Library {
+            volume: 0.37,
+            ..Default::default()
+        };
+        std::fs::write(
+            path.with_extension("json.bak"),
+            serde_json::to_vec(&backup).unwrap(),
+        )
+        .unwrap();
+
+        let (loaded, notice) = Library::load(&path);
+        assert_eq!(loaded.volume, backup.volume);
+        assert!(notice
+            .unwrap_or_default()
+            .contains("restored from the backup"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unreadable_library_restores_from_backup() {
+        let dir =
+            std::env::temp_dir().join(format!("oopylo-library-unreadable-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("library.json");
+        std::fs::create_dir(&path).unwrap();
+        let backup = Library {
+            volume: 0.37,
+            ..Default::default()
+        };
+        std::fs::write(
+            path.with_extension("json.bak"),
+            serde_json::to_vec(&backup).unwrap(),
+        )
+        .unwrap();
+
+        let (loaded, notice) = Library::load(&path);
+        assert_eq!(loaded.volume, backup.volume);
+        assert!(notice
+            .unwrap_or_default()
+            .contains("restored from the backup"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

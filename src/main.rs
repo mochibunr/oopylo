@@ -465,7 +465,7 @@ impl OopyloApp {
         // First run means "no file before loading": a damaged file is moved
         // aside during load, which must not make us overwrite the volume of
         // a library that was just restored from its backup.
-        let first_run = !library_path.exists();
+        let first_run = !library_path.exists() && !library_path.with_extension("json.bak").exists();
         let (library, library_notice) = Library::load(&library_path);
         let (settings, settings_notice) = settings::Settings::load(&settings_path);
         logging::set_verbose_audio(settings.audio.verbose_audio_logging);

@@ -618,3 +618,13 @@ Append-only log of choices that shape this project. Its job: stop agents (and hu
 - **Alternatives rejected:** Keeping the 860pt cap (the reference is full-width); a flush-to-edge bar with top-only rounding (rust-glass `Corner` is uniform per Panel, and the floating 12pt margin is the app's existing language); keeping times in the subtitle (the reference puts them at the seek row's ends where they are always visible).
 - **Consequences:** The seek scrub returns from the top edge to the bottom row (the top-edge experiment is superseded). The geometry test now asserts the bar equals the content column instead of a 860pt cap, and the play-center assertion caught `bar_transport_w` drifting from the drawn sizes (176/108 fixed). Undo/menu click coordinates still pass unchanged.
 - **Affects:** `src/player.rs` (chip, transport sizes, seek row), `src/player_ui.rs` (`player_bar_width/x`, `bar_transport_w`), `src/layout.rs` (bar spans the column; tests), `src/main.rs` (bar height 86/114), `src/tests.rs` (geometry assertions), `README.md`.
+
+### DEC-0059: Recover JSON stores when the primary file cannot be read
+- **Date:** 2026-12-25
+- **Status:** Accepted
+- **Decided by:** Agent (user delegated improvement choices for this AFK pass)
+- **Context:** `Library::load` and `Settings::load` both returned defaults immediately for any primary-file read error, even when a valid `.bak` existed. Missing or unreadable primaries could therefore hide the last good user data. The two stores also duplicated their corruption recovery logic.
+- **Decision:** Use one JSON-store loader for both files. It tries the backup after missing, unreadable, or invalid primary data, preserves damaged readable primaries, and reports failed reads/recovery. First-run library initialization checks for a backup so it does not replace recovered volume and lyrics-offset values with defaults.
+- **Alternatives rejected:** Keep the early default return (silently discards recoverable data); duplicate backup handling in both stores (keeps the behavior drift-prone).
+- **Consequences:** A missing primary with no backup still behaves like first run. The shared loader’s fallback notices must remain store-specific (`starting empty` vs `using defaults`).
+- **Affects:** `src/library.rs`, `src/settings.rs`, `src/main.rs`, `ARCHITECTURE.md`.

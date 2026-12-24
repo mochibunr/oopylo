@@ -641,34 +641,13 @@ impl Settings {
     /// preserved and/or a backup was restored. A damaged file moves to
     /// `settings.corrupt-<stamp>.json` (unique, never overwritten by a
     /// later save), then the last good `.bak` is tried before defaults.
+    /// The backup is also tried if the primary file is missing or unreadable.
     pub fn load(path: &Path) -> (Self, Option<String>) {
-        let Ok(text) = std::fs::read_to_string(path) else {
-            return (Self::default(), None);
-        };
-        match serde_json::from_str::<Self>(&text) {
-            Ok(mut s) => {
-                s.migrate();
-                s.sanitize();
-                (s, None)
-            }
-            Err(_) => {
-                let mut notice = "Settings file was damaged".to_string();
-                if let Some(corrupt) = crate::library::preserve_corrupt(path) {
-                    notice.push_str(&format!("; saved as {}", corrupt.display()));
-                }
-                let bak = path.with_extension("json.bak");
-                if let Ok(bak_text) = std::fs::read_to_string(&bak) {
-                    if let Ok(mut s) = serde_json::from_str::<Self>(&bak_text) {
-                        s.migrate();
-                        s.sanitize();
-                        notice.push_str(" and restored from the backup");
-                        return (s, Some(notice));
-                    }
-                }
-                notice.push_str("; using defaults");
-                (Self::default(), Some(notice))
-            }
-        }
+        let (mut settings, notice) =
+            crate::library::load_json_with_backup::<Self>(path, "Settings", "using defaults");
+        settings.migrate();
+        settings.sanitize();
+        (settings, notice)
     }
 
     /// Bring older files forward. Each step is additive so a file from any
@@ -972,6 +951,34 @@ mod tests {
             .find(|e| e.file_name().to_string_lossy().contains("corrupt"))
             .expect("damaged settings kept under a unique name");
         assert_eq!(std::fs::read_to_string(corrupt.path()).unwrap(), "{nope");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn missing_settings_restores_from_backup() {
+        let dir =
+            std::env::temp_dir().join(format!("oopylo-settings-missing-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        let backup = Settings {
+            playback: PlaybackSettings {
+                default_volume: 0.37,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        std::fs::write(
+            path.with_extension("json.bak"),
+            serde_json::to_vec(&backup).unwrap(),
+        )
+        .unwrap();
+
+        let (loaded, notice) = Settings::load(&path);
+        assert_eq!(loaded.playback.default_volume, 0.37);
+        assert!(notice
+            .unwrap_or_default()
+            .contains("restored from the backup"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

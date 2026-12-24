@@ -5,10 +5,10 @@ STATUS: INITIALIZED (2026-12-17)
 ## 1. Overview
 
 - **Name:** oopylo
-- **Purpose:** Third-party music client (planned). Intended first use is personal desktop listening on Windows and Arch Linux: search, playback, queue, playlists, and a local library.
-- **Type:** Desktop application (Rust + rust-glass decided in DEC-0002; targets/source/audience in DEC-0003; Phase 1/2 built on Windows, DEC-0005)
+- **Purpose:** Personal desktop music client for search, streaming playback, queue, playlists, lyrics, downloads, and a local library.
+- **Type:** Native Rust desktop application using rust-glass (DEC-0002/0003/0005); Windows verified, Arch Linux verification pending.
 - **Primary outputs / deliverables:** `target/release/oopylo.exe` (Windows, current build); `PLAN.md` (plan)
-- **Current state:** Phases 1–3 core + lyrics + settings built on Windows (2026-12-18). Searchable/playable app with persistent smart queue, playlists/favorites/history/downloads, artwork rows, LRCLIB lyrics, OS media controls, a Settings page, and a buffered audio pipeline with resume-on-recovery. Arch verification pending user run.
+- **Current state:** Search and browse, streaming playback with recovery, smart queue, local library, downloads, synced lyrics, OS media controls, Home feed and local recommendations, and three appearance styles are implemented. Windows checks pass; Arch verification is pending the user's run.
 
 ## 2. Stack and tooling
 
@@ -30,13 +30,13 @@ Windows manifest: `app.manifest` (PerMonitorV2) embedded at build time by `build
 | Purpose | Command | Run from | Last result |
 |---------|---------|----------|-------------|
 | Install / setup | none (cargo fetches deps on first build) | workspace root | — |
-| Build | `cargo build --release` | workspace root | PASS 2026-12-22 (`target/release/oopylo.exe`) |
+| Build | `cargo build --release --locked` | workspace root | PASS 2026-12-25 (`target/release/oopylo.exe`) |
 | Run / start | `.\target\release\oopylo.exe` | workspace root | PASS 2026-12-17 (GUI launch + screenshot; search via Enter) |
-| Test | `cargo test --release` | workspace root | PASS 2026-12-22 (91 passed, 1 ignored: unit + harness + headless UI sweep + player geometry + menu flows) |
-| Lint | `cargo clippy --release --all-targets` | workspace root | PASS 2026-12-22 (0 warnings, `-D warnings`) |
-| Typecheck | covered by clippy + build | workspace root | PASS 2026-12-22 |
-| Format | `cargo fmt` | workspace root | PASS 2026-12-22 |
-| **THE CHECK (everything)** | `cargo fmt` + clippy + test + build (sequence above) | workspace root | PASS 2026-12-22 |
+| Test | `cargo test --release --locked` | workspace root | PASS 2026-12-25 (116 passed, 1 ignored; includes headless UI sweep and interaction tests) |
+| Lint | `cargo clippy --release --all-targets --locked -- -D warnings` | workspace root | PASS 2026-12-25 (0 warnings) |
+| Typecheck | covered by clippy + build | workspace root | PASS 2026-12-25 |
+| Format | `cargo fmt --check` | workspace root | PASS 2026-12-25 |
+| **THE CHECK (everything)** | `cargo fmt --check` + clippy + test + build (sequence above) | workspace root | PASS 2026-12-25 |
 
 **Verification when no automated check exists:** n/a — automated check exists. Note the integration test needs GPU + audio device + network.
 
@@ -46,8 +46,8 @@ Windows manifest: `app.manifest` (PerMonitorV2) embedded at build time by `build
 oopylo/
 ├── AGENTS.md        # Project operating contract (copy of global AGENTS.md, 2026-12-17)
 ├── ARCHITECTURE.md  # This file
-├── DECISIONS.md     # Append-only decision log (DEC-0001..DEC-0021)
-├── PLAN.md          # Draft build plan for oopylo (Phase 1/2 built on Windows; Phase 3 pending)
+├── DECISIONS.md     # Append-only decision log (DEC-0001..DEC-0059)
+├── PLAN.md          # Product plan, roadmap and legal notes
 ├── README.md        # Product overview, build/run instructions
 ├── Cargo.toml / Cargo.lock / build.rs / app.manifest
 ├── docs/            # PHASE0.md (read/reproduce record, 2026-12-18 audio + UI round), screenshots/
@@ -81,8 +81,8 @@ Components (built; see `PLAN.md` for the wider plan):
 - **Public surface:** `OopyloApp` (`App` impl) in `src/main.rs`.
 - **Key files:** `src/main.rs`, `app.manifest`, `build.rs`
 
-### Provider adapters (built Phase 2 core)
-- **Responsibility:** Search/browse/playlist/lyrics/stream data behind one trait, per music source. Lyrics come from a keyless chain (DEC-0027, DEC-0045): LRCLIB -> LastWave Lyrics API -> AMLL TTML API -> YouTube Music by video id, word-sync first, line/plain fallback; TTML parsed by roxmltree, enhanced-LRC word tags supported.
+### Provider adapter (built Phase 2 core)
+- **Responsibility:** Search, browse, stream, artwork, Home feed, country chart, related-track, and lyrics requests behind the provider Command/Event channel. Lyrics use a keyless chain (DEC-0027/0045): LRCLIB -> LastWave Lyrics API -> AMLL TTML API -> YouTube Music by video id, word-sync first, line/plain fallback; TTML parsed by roxmltree, enhanced-LRC word tags supported.
 - **Depends on:** External music service APIs; unofficial YouTube via innertube-rs (DEC-0004, anonymous ops proven on Windows; authenticated ops untested).
 - **Used by:** Player, library, UI.
 - **Public surface:** `provider::spawn` command/event channels consumed by `src/main.rs`.
@@ -92,14 +92,14 @@ Components (built; see `PLAN.md` for the wider plan):
 - **Responsibility:** Preference-based Home picks from explicit saves (never history ranking), variant collapse (remix/cover/live), and a seeded weighted sample for variety; related-songs expansion of saved seeds.
 - **Depends on:** `library::{Playlist, DownloadRecord}`, `track::{normalize_key, same_song}`, provider `Command::Related` results.
 - **Used by:** `src/home.rs` (rendering), `src/main.rs` (recompute fingerprint `HomePicksKey`, exclusions, related seed requests).
-- **Public surface:** `discovery::{base_title, is_variant_of, Taste, HomeSources, preference_picks}`.
+- **Public surface:** `discovery::{base_title, is_variant_of, Taste, DiscoveryInput, build_feed}`.
 - **Key files:** `src/discovery.rs`
 
 ### Audio engine and queue (built Phase 2 core)
 - **Responsibility:** Playback state, queue/shuffle/repeat, stream re-resolution on expiry.
 - **Depends on:** Provider adapters; rodio (DEC-0004, local playback + MP4 decode proven on Windows).
 - **Used by:** UI.
-- **Public surface:** Proposed player state machine in `PLAN.md`.
+- **Public surface:** `TransportState` and recovery helpers in `src/transport.rs`; pure queue operations in `src/queue.rs`.
 - **Key files:** `src/audio.rs` (queue state lives in `src/main.rs`, in-memory)
 
 ### Local library (built Phase 3, JSON persistence)
@@ -123,16 +123,16 @@ Components (built; see `PLAN.md` for the wider plan):
 - **Public surface:** `settings::Settings`, `theme::{Palette, TypeRole, type_size, apply, metrics}`, `anim::Motion`, `ui_kit::{section_header, settings_card, pill_chip, art_frame}`.
 - **Key files:** `src/settings.rs`, `src/settings_page.rs`, `src/theme.rs`, `src/anim.rs`, `src/ui_kit.rs`
 
-### Home (new 2026-12-20)
-- **Responsibility:** Artwork-first Home page: local-time greeting + listening stats, quick-access tile grid (2 cols narrow / 3 wide), and card shelves (*Jump Back In*, *Made For You*, *Your Playlists*) with keyboard card focus (`home_focus`).
-- **Depends on:** `library::home_picks`, `home_picks` fingerprint cache, artwork map, `ui_kit`, `views::page_header`.
+### Home
+- **Responsibility:** Artwork-first Home page with a greeting and listening stats, a region-localized YouTube Music feed with horizontal shelves and continuation, country charts, local recommendation shelves, quick-access tiles, and keyboard card focus (`home_focus`).
+- **Depends on:** provider Home feed and Explore commands, `library::home_picks`, the home-picks fingerprint cache, artwork map, `ui_kit`, `views::page_header`.
 - **Used by:** `src/main.rs` (`F_HOME` arm calls `self.draw_home`).
 - **Public surface:** `OopyloApp::draw_home` in `src/home.rs`.
 - **Key files:** `src/home.rs`
 
 ## 6. Data and control flow
 
-Built (Windows-verified 2026-12-17): single Rust process. `App::update` renders from app state and drains provider + OS-media events each frame; a background tokio runtime (`src/provider.rs`) runs each command as its own spawned task (search, stream resolve, cache download, artwork, LRCLIB lyrics — nothing queues behind thumbnails anymore); rodio plays from a shared stream buffer that a provider fetcher fills (the decoder reads local data only) with a whole-file download fallback (controls from the UI thread); playwire publishes SMTC/MPRIS state and forwards OS media commands as events. Queue/playlists/favorites/history/settings persist to `library.json` in the OS data dir (corrupt-load backs up to `.bak`; saves are atomic temp+rename, volume saves on drag-end); fallback downloads cap the audio cache at 512MB (oldest-first eviction). YouTube-specific types stay inside `src/provider.rs` behind our TrackItem/Event boundary (swappable source).
+Built (Windows-verified 2026-12-17): single Rust process. `App::update` renders from app state and drains provider + OS-media events each frame; a background tokio runtime (`src/provider.rs`) runs each command as its own spawned task (search, stream resolve, cache download, artwork, LRCLIB lyrics — nothing queues behind thumbnails anymore); rodio plays from a shared stream buffer that a provider fetcher fills (the decoder reads local data only) with a whole-file download fallback (controls from the UI thread); playwire publishes SMTC/MPRIS state and forwards OS media commands as events. Queue/playlists/favorites/history/settings persist to `library.json` and `settings.json` in the OS data dir (missing, unreadable, or damaged JSON tries the last good `.bak`; damaged primary files are preserved; saves use temp+rename, volume saves on drag-end); fallback downloads cap the audio cache at 512MB (oldest-first eviction). YouTube-specific types stay inside `src/provider.rs` behind our TrackItem/Event boundary (swappable source).
 
 ## 7. External dependencies and integrations
 
@@ -144,7 +144,7 @@ Built (Windows-verified 2026-12-17): single Rust process. `App::update` renders 
 | AMLL TTML API | Free, keyless TTML word-by-word lyrics per [amll.dev HTTP API](https://amll.dev/reference/http-api/overview); 50 req/s per IP (DEC-0027) | `src/provider.rs` | none |
 | LRCLIB | Free, keyless lyrics database; word sync via `lyricsfile` when present (DEC-0009/0027) | `src/provider.rs` | none |
 | rodio 0.23.0 | Audio playback + Symphonia decoding per [docs.rs](https://docs.rs/rodio/0.23.0/rodio/) | `src/audio.rs` | none |
-| YouTube Music (unofficial) | Decided v1 source direction (DEC-0003); exact path chosen by Phase 0 spike criteria. `ytmusicapi` documents search, library, playlists, and lyrics features, and states it is "not supported nor endorsed by Google" ([docs](https://ytmusicapi.readthedocs.io/en/stable/)). Rust path: innertube-rs generic player MP4 streams (DEC-0004). | none yet | none yet |
+| YouTube Music (unofficial) | Search, browse, Home feed, country charts, stream URL resolution, and related tracks via innertube-rs (DEC-0004/0053/0055). | `src/provider.rs` | `SystemSettings.region` is passed to the provider session |
 | Spotify Web API (optional, later) | Possible future metadata/playback adapter. Personal tier serves up to 5 users; Business tier requires a registered business + KYB verification per Spotify, 8 Dec 2026 ([post](https://developer.spotify.com/blog/2026-12-08-updates-to-spotify-for-developers)). | none yet | Client ID/secret are user-supplied at runtime in the proposal; names TBD at scaffold |
 
 ## 8. Conventions (observed, not aspirational)
@@ -223,7 +223,7 @@ Built (Windows-verified 2026-12-17): single Rust process. `App::update` renders 
 **Hazards / fragile areas:**
 - rust-glass 0.4.0 documents Windows as tested by hand on Vulkan and DirectX 12 and Linux (Vulkan) in CI (Rust 1.90+ and a Vulkan/DirectX 12/Metal GPU required) per the [0.4.0 crate page](https://docs.rs/crate/rust-glass/0.4.0); verified on Windows here (Spike A, 2026-12-17: build + headless + GUI launch); on Arch/GPU/drivers/display sessions it remains unverified pending the user's Arch run. 0.x versioning also means breaking changes between minors are possible (unverified — pin and upgrade deliberately).
 - Windows DPI: pre-manifest builds cropped at startup on the 125% test display (winit scale 1.0). Manifest fixes scale (verified: inner 1375x900 @1.25, maximized screen 1536x792.8 points). Other displays/OS unverified. Note: screenshots taken from DPI-unaware processes show virtualized coordinates — make the capture process DPI-aware first.
-- Library JSON: a corrupt load MOVES the bad file to a unique `library.corrupt-<stamp>.json` (never overwritten), tries the last good `.bak`, then falls back to empty (DEC-0052 supersedes the DEC-0009 `.bak` copy, which the next save clobbered); saves still keep the previous file as `.bak` and now return errors that surface in the UI. `settings.json` follows the same recovery. Schema changes still need deliberate migration.
+- Library/settings JSON: missing, unreadable, or damaged primary files try the last good `.bak`; a damaged readable primary MOVES to a unique `*.corrupt-<stamp>.json` (never overwritten). Failed recovery reports a notice and falls back to defaults (DEC-0052/0059); saves keep the previous file as `.bak` and return errors surfaced in the UI. Schema changes still need deliberate migration.
 - Streaming: the decoder reads only local spool data (`src/stream.rs`); network fetching runs on the provider's tokio runtime. The audio callback thread never performs network I/O (verified in rodio 0.23 source). When starved, the reader waits on a condvar in 100 ms slices while the controller pauses into Buffering.
 - Stream recovery keeps the position: `ResumePoint` is captured before switching and applied once after the new source is ready; history/lyrics/queue are not touched. At most 3 attempts, then a visible Retry.
 - No audio device never panics: the engine starts silent and the UI shows the error with a retry path; device loss preserves the position.
@@ -234,7 +234,7 @@ Built (Windows-verified 2026-12-17): single Rust process. `App::update` renders 
 
 - googlevideo intermittently returns 403 on ranged requests (observed 2026-12-18 even on freshly resolved URLs). The fetcher retries with backoff and re-resolves; the controller falls back to the whole-file download path, which resumes at the captured position. Re-investigated 2026-12-21 from the app log (403 at exactly byte 1,048,576 on both streaming and download): a fresh URL served the whole file (206, 4,189,690 bytes), ANDROID_VR/IOS player clients returned 403 where the default client returned 206, and a `range=` query param is ignored by googlevideo (200, not 206). So it is a per-URL/source-side restriction (degraded player response or missing PO token), not a client choice, format choice, or reader bug; oopylo keeps auto-skip + Retry and cannot lift the restriction locally.
 - Stream spool files (`<cache>/*.stream`) are counted and evicted by `enforce_cache_cap`, and stale `.stream` files from prior sessions are cleaned at provider startup.
-- Settings JSON: corrupt load backs up to `settings.json.bak` and falls back to defaults; unknown/new fields default through serde.
+- Settings JSON: missing, unreadable, or corrupt files try `settings.json.bak`; unknown/new fields default through serde.
 - Headless UI tests need GPU + audio device + network and must isolate `library.json` and `settings.json` paths (session restore otherwise overrides the test's folder).
 
 **Known pre-existing problems (not caused by current work):**
@@ -258,6 +258,8 @@ Built (Windows-verified 2026-12-17): single Rust process. `App::update` renders 
 | Sibling source | Alternative playable match for the same track, shown when the top match is wrong. |
 
 ## 14. Change log of this file
+
+- 2026-12-25: Project map refreshed and JSON recovery updated (DEC-0059): Home/feed, provider, current scope, and decision-log references now match the implementation; library and settings use one backup-aware loader; missing/unreadable primaries can restore `.bak`, and first-run defaults do not replace recovered library values. Added recovery tests and stabilized the parallel audio-log test. Verified: 116 passed / 1 ignored, fmt, clippy, and release build.
 
 - 2026-12-17: Bootstrapped from empty workspace. No code/stack exists; proposed design recorded as unverified and pointing to `PLAN.md`.
 - 2026-12-17: Stack decided (DEC-0002): Rust + rust-glass 0.4.0 for UI. `PLAN.md` and this file updated; audio/network/SQLite crates remain TBD by Phase 0 spikes. Nothing scaffolded.
