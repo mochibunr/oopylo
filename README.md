@@ -33,8 +33,8 @@
 | **Lyrics** | LRCLIB synced lyrics — word-by-word wipe when timings exist, otherwise line-synced; active line stays centered, distance blur, click-to-seek, lyrics offset adjustable in Settings, immersive mode (press `F`) with transport under the artwork |
 | **Home** | Local recommendations only — scored from favorites, history, playlists, and downloads; no account, no tracking |
 | **Library** | Playlists, favorites, auto-recorded history, downloads — all persisted across restarts |
-| **Player** | Full-width floating bar: rounded track chip (artwork + title), dead-center transport with a large play button, action cluster, and a times-flanked seek row; volume popover, sleep timer, Buffering/Reconnecting states; optional auto-hide pill and idle-fade in Settings > Appearance; seek bars use the Material 3 style family (Classic, M3, Wavy, Expressive, Dotted) with customizable thumb, wave, gap and stop dot — live-previewed in Settings > Appearance > Seek bar |
-| **Sidebar** | Morphing collapse to an icon rail, draggable edge (snap to rail, pull to hide, double-click to reset), sliding selection highlight; in the rail a vertical player fills the bottom space (artwork, seek, transport, shuffle/repeat) in place of the capsule |
+| **Player** | Full-window floating bar in every sidebar state: large artwork and track details at left, dead-center transport, a centered times-flanked seek row, and a volume icon that opens the slider and mute popup; sleep timer, Buffering/Reconnecting states, optional auto-hide pill and idle-fade in Settings > Appearance; seek bars use the Material 3 style family (Classic, M3, Wavy, Expressive, Dotted) with customizable thumb, wave, gap and stop dot — live-previewed in Settings > Appearance > Seek bar |
+| **Sidebar** | Morphing collapse to an icon rail, draggable edge (snap to rail, pull to hide, double-click to reset), sliding selection highlight; navigation stays above the shared horizontal player in both open and compact states |
 | **System** | OS media keys and flyout (Windows SMTC, Linux MPRIS), full Settings page (theme, accent, audio device, buffer, lyrics, cache, diagnostics) |
 
 ## Quick start

@@ -279,7 +279,7 @@ fn headless_ellipsis_remove_and_undo() {
     );
     assert!(app.undo.is_some(), "remove should offer undo");
     // Undo banner button (bar sits above the taller player).
-    click(&mut h, &mut app, 912.0, 594.0);
+    click(&mut h, &mut app, 912.0, 526.0);
     h.settle(&mut app, 0.6);
     assert_eq!(app.library.queue.len(), 3, "undo should restore the queue");
     let _ = std::fs::remove_file(&app.library_path);
@@ -668,6 +668,7 @@ fn headless_screen_sweep() {
                 start: i as f64 * 5.0,
                 text: format!("Line {i} of a long song with words that vary in length"),
                 words: Vec::new(),
+                ..Default::default()
             })
             .collect(),
     )));
@@ -916,13 +917,18 @@ fn headless_screen_sweep() {
         Some(RAIL_W),
         "compact drag lands on the icon rail"
     );
-    // Settled rail: the vertical player takes over from the capsule.
+    // Settled rail keeps the full-width horizontal player.
     h.settle(&mut app, 0.8);
-    assert!(
-        app.compact_player,
-        "settled compact rail activates the vertical rail player"
+    assert!(app.compact_player, "settled compact rail state is active");
+    let bar = app.last_player_rect.expect("horizontal player drawn");
+    assert!((bar.min.x - 8.0).abs() < 0.01);
+    assert!((bar.width() - 884.0).abs() < 0.01);
+    save_png(
+        &h.pixels(),
+        900,
+        560,
+        "oopylo-sweep-light-compact-sidebar-player.png",
     );
-    save_png(&h.pixels(), 900, 560, "oopylo-sweep-light-rail-player.png");
     // ...and pulling further hides it entirely.
     h.step(
         &mut app,
@@ -983,20 +989,18 @@ fn headless_player_geometry_invariants() {
     let play = app.last_play_rect.expect("play drawn");
     let sleep = app.last_sleep_rect.expect("sleep badge drawn");
     let title = app.last_title_rect.expect("title stack drawn");
-    // The bar spans the content column (the reference bar is full-width),
-    // starting right of the sidebar.
+    // The bar spans the window at the full sidebar width.
     let side = app.last_side_rect.expect("sidebar drawn");
-    let expected_w = 1400.0 - (side.max.x + 8.0) - 8.0;
     assert!(
-        (bar.width() - expected_w).abs() < 0.01,
-        "bar width {} != content column {}",
-        bar.width(),
-        expected_w
+        (bar.width() - 1384.0).abs() < 0.01,
+        "bar width {} != full window width",
+        bar.width()
     );
     assert!(
-        (bar.min.x - (side.max.x + 8.0)).abs() < 0.01,
-        "bar should start at the content column"
+        (bar.min.x - 8.0).abs() < 0.01,
+        "bar should start at the window margin"
     );
+    assert!(!bar.intersects(&side), "bar overlaps sidebar");
     let off = (play.center().x - bar.center().x).abs();
     assert!(off <= 2.0, "play center off by {off}pt");
     assert!(!sleep.intersects(&play), "sleep badge overlaps transport");
@@ -1015,7 +1019,7 @@ fn headless_player_geometry_invariants() {
     let bar = app.last_player_rect.expect("bar drawn");
     let retry = app.last_retry_rect.expect("retry drawn");
     assert!(
-        bar.height() >= 111.0,
+        bar.height() >= 165.0,
         "expanded bar height {}",
         bar.height()
     );
@@ -1353,6 +1357,7 @@ fn headless_lyrics_art_fallback_and_scrub_tooltip() {
                 start: i as f64 * 5.0,
                 text: "Uh, me and my niggas tryna get it, ya bish (ya bish, ya bish)".to_string(),
                 words: Vec::new(),
+                ..Default::default()
             })
             .collect(),
     )));

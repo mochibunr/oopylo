@@ -199,12 +199,12 @@ impl OopyloApp {
                         } else {
                             pal.text_secondary
                         };
-                        p.icon(c, 16.0, Icon::Layers, col);
+                        p.icon(c, 16.0, Icon::Queue, col);
                     });
                     if q.clicked() {
                         act_queue = true;
                     }
-                    ui.caption("Volume");
+                    ui.caption(&format!("Volume {:.0}%", self.library.volume * 100.0));
                     // The slider needs real width; the capsule still carries
                     // volume when the page is narrow.
                     if avail_w >= 520.0 {

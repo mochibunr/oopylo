@@ -1,6 +1,6 @@
 [package]
 name = "oopylo"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 
 [dependencies]
@@ -29,3 +29,10 @@ codegen-units = 1
 
 [profile.dev.package."*"]
 opt-level = 3
+
+# Local copy of rust-glass 0.4.0 with a redrawn icon set (src/icon.rs).
+[patch.crates-io]
+rust-glass = { path = "vendor/rust-glass" }
+
+[workspace]
+exclude = ["vendor/rust-glass"]

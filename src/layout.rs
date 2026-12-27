@@ -2,9 +2,7 @@
 //! values. No drawing, audio or network - `main.rs` animates the springs
 //! and hands the values in; the same function feeds the layout tests.
 
-use rust_glass::geometry::{rect, vec2, Rect};
-
-use crate::player_ui::{player_bar_width, player_bar_x};
+use rust_glass::geometry::{rect, Rect};
 
 pub(crate) struct LayoutInput {
     pub screen: Rect,
@@ -16,8 +14,6 @@ pub(crate) struct LayoutInput {
     /// RAIL_W = rail, else full).
     pub sidebar_target: f32,
     pub rail_w: f32,
-    /// Height reserved for the vertical rail player.
-    pub rail_player_h: f32,
     /// Floating player height this frame (spring-animated: grows for
     /// the Retry row).
     pub player_h: f32,
@@ -37,13 +33,9 @@ pub(crate) struct LayoutRects {
     /// Read by the layout tests (player clearance math).
     #[allow(dead_code)]
     pub player_y: f32,
-    /// Player visibility folded with the rail hand-over (the capsule
-    /// fades out as the rail player fades in).
+    /// Player visibility, animated for immersive and auto-hide states.
     pub capsule_t: f32,
     pub rail_settled: bool,
-    /// Read by the layout tests (the rail hand-over curve).
-    #[allow(dead_code)]
-    pub rail_openness: f32,
     pub morph_e: f32,
     pub bar_fade: f32,
 }
@@ -51,15 +43,16 @@ pub(crate) struct LayoutRects {
 pub(crate) fn compute_layout(i: LayoutInput) -> LayoutRects {
     let screen = i.screen;
     let rail_settled = i.sidebar_target > 0.0 && i.sidebar_target <= i.rail_w + 2.0;
-    let rail_openness = ((i.sidebar_w - i.rail_w) / 88.0).clamp(0.0, 1.0);
-    let capsule_t = i.player_t * if rail_settled { rail_openness } else { 1.0 };
-    // The sidebar runs to the bottom of the window (8pt margins all
-    // around, never touching the edge). The player lives to its right.
+    let capsule_t = i.player_t;
+    // Keep the sidebar above the full-width player whenever the player is
+    // visible, so its pinned Settings row remains clickable.
+    let player_y = screen.max.y - 12.0 - i.player_h;
+    let side_bottom = screen.max.y - 8.0 - (i.player_h + 12.0) * i.player_t;
     let side = rect(
         8.0,
         8.0 + i.title_h,
         i.sidebar_w,
-        (screen.max.y - 16.0 - i.title_h).max(8.0),
+        (side_bottom - 8.0 - i.title_h).max(8.0),
     );
     let main_x = if i.sidebar_w > 2.0 {
         side.max.x + 8.0
@@ -73,56 +66,19 @@ pub(crate) fn compute_layout(i: LayoutInput) -> LayoutRects {
     // player out.
     let content = rect(main_x, i.title_h, main_w, screen.max.y - i.title_h);
     let top = 8.0;
-    let player_y = screen.max.y - 12.0 - i.player_h;
     let full_bottom = screen.max.y - player_y + 10.0;
     let bottom = 10.0 + (full_bottom - 10.0) * capsule_t;
-    // The player floats centered in the content column (at most 860pt
-    // wide; fills the column when narrow) and slides down/out as
-    // immersive mode engages. When the sidebar settles into the rail,
-    // the bar instead morphs into the vertical player's zone at the
-    // rail's bottom (same spring as the sidebar width).
-    let player_w = player_bar_width(main_w);
+    // The horizontal player spans the window at every sidebar width and
+    // slides down/out as immersive mode engages.
     let home_rect = rect(
-        player_bar_x(main_x, main_w, player_w),
+        8.0,
         player_y + (1.0 - i.player_t) * (i.player_h + 24.0),
-        player_w,
+        (screen.max.x - 16.0).max(120.0),
         i.player_h,
     );
-    let morph_t = if rail_settled {
-        (1.0 - rail_openness).clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
-    let morph_e = morph_t * morph_t * (3.0 - 2.0 * morph_t);
-    let bar_fade = if rail_settled {
-        let f = ((morph_e - 0.10) / 0.45).clamp(0.0, 1.0);
-        1.0 - f * f * (3.0 - 2.0 * f)
-    } else {
-        1.0
-    };
-    let player_rect = if morph_e > 0.0 {
-        // Rail player zone: panel content box (14pt panel padding inside
-        // the 8pt window margin) at the settled rail width.
-        let zone_w = i.rail_w - 28.0;
-        let zone_bottom = screen.max.y - 8.0 - 14.0;
-        let rail_rect = Rect {
-            min: vec2(8.0 + 14.0, zone_bottom - i.rail_player_h),
-            max: vec2(8.0 + 14.0 + zone_w, zone_bottom),
-        };
-        let lerp = |a: f32, b: f32| a + (b - a) * morph_e;
-        Rect {
-            min: vec2(
-                lerp(home_rect.min.x, rail_rect.min.x),
-                lerp(home_rect.min.y, rail_rect.min.y),
-            ),
-            max: vec2(
-                lerp(home_rect.max.x, rail_rect.max.x),
-                lerp(home_rect.max.y, rail_rect.max.y),
-            ),
-        }
-    } else {
-        home_rect
-    };
+    let morph_e = 0.0;
+    let bar_fade = 1.0;
+    let player_rect = home_rect;
     LayoutRects {
         side,
         main_x,
@@ -134,7 +90,6 @@ pub(crate) fn compute_layout(i: LayoutInput) -> LayoutRects {
         player_y,
         capsule_t,
         rail_settled,
-        rail_openness,
         morph_e,
         bar_fade,
     }
@@ -143,9 +98,9 @@ pub(crate) fn compute_layout(i: LayoutInput) -> LayoutRects {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rust_glass::geometry::vec2;
 
     const RAIL_W: f32 = 72.0;
-    const RAIL_PLAYER_H: f32 = 250.0;
 
     fn inside(inner: Rect, outer: Rect) -> bool {
         inner.min.x >= outer.min.x - 0.01
@@ -171,8 +126,7 @@ mod tests {
             sidebar_w: target,
             sidebar_target: target,
             rail_w: RAIL_W,
-            rail_player_h: RAIL_PLAYER_H,
-            player_h: 62.0,
+            player_h: 140.0,
             player_t: 1.0,
         })
     }
@@ -206,18 +160,13 @@ mod tests {
                             "{tag}: main column overlaps sidebar"
                         );
                     }
-                    // The player floats in the content column, clear of
-                    // the sidebar, unless it is morphing into the rail.
-                    if l.morph_e < 0.01 {
-                        assert!(
-                            l.player_rect.min.x >= l.main_x - 0.01,
-                            "{tag}: player left of content column"
-                        );
-                        assert!(
-                            l.player_rect.max.x <= window.max.x + 0.01,
-                            "{tag}: player past the right edge"
-                        );
-                    }
+                    // The horizontal player spans the window regardless
+                    // of sidebar state.
+                    assert!((l.player_rect.min.x - 8.0).abs() < 0.01, "{tag}: player x");
+                    assert!(
+                        (l.player_rect.max.x - (w - 8.0)).abs() < 0.01,
+                        "{tag}: player right"
+                    );
                     // The player always clears the bottom edge.
                     assert!(
                         l.player_rect.max.y <= h - 11.0,
@@ -225,9 +174,7 @@ mod tests {
                     );
                     // While the horizontal bar is visible, the bottom
                     // inset reserves it plus margin so the last list row
-                    // can scroll clear. In the settled rail the bar hands
-                    // over to the rail player (capsule_t = 0) and the
-                    // inset intentionally drops to its 10pt floor.
+                    // can scroll clear.
                     if l.capsule_t > 0.5 {
                         assert!(
                             l.bottom >= h - l.player_rect.min.y + 8.0,
@@ -238,7 +185,7 @@ mod tests {
                     }
                     // Fixed surfaces do not overlap (content may run
                     // under the floating bars by design).
-                    if l.morph_e < 0.01 && l.side.width() > 2.0 {
+                    if l.side.width() > 2.0 {
                         assert!(
                             !l.side.intersects(&l.player_rect),
                             "{tag}: player overlaps sidebar"
@@ -251,15 +198,13 @@ mod tests {
         }
     }
 
-    /// The bar floats centered at its 860pt cap on wide windows and fills
-    /// narrow columns inside the content area.
+    /// The bar spans the window at wide and compact sidebar widths.
     #[test]
-    fn player_spans_the_content_column() {
+    fn player_spans_the_window_with_compact_sidebar() {
         let wide = layout_at(1440.0, 800.0, "hidden");
-        assert!((wide.player_rect.width() - wide.content.width()).abs() < 0.01);
-        assert!((wide.player_rect.min.x - wide.content.min.x).abs() < 0.01);
-        let narrow = layout_at(900.0, 720.0, "full");
-        assert!((narrow.player_rect.width() - narrow.content.width()).abs() < 0.01);
-        assert!(narrow.player_rect.width() >= 120.0);
+        assert!((wide.player_rect.width() - 1424.0).abs() < 0.01);
+        let rail = layout_at(900.0, 720.0, "rail");
+        assert!((rail.player_rect.width() - 884.0).abs() < 0.01);
+        assert!(!rail.side.intersects(&rail.player_rect));
     }
 }

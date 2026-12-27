@@ -78,6 +78,11 @@ pub struct Library {
     /// User sibling overrides (original id -> chosen source track).
     #[serde(default)]
     pub overrides: Vec<TrackOverride>,
+    /// First index of the autoplay/radio section, or None if every entry is
+    /// user-owned. Explicit Play next / Add to queue always land before this
+    /// boundary (YouTube Music queue model).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub autoplay_from: Option<usize>,
 }
 
 /// Aggregated local listening statistics derived from history.
@@ -252,6 +257,7 @@ impl Default for Library {
             recent_searches: Vec::new(),
             downloads: Vec::new(),
             overrides: Vec::new(),
+            autoplay_from: None,
         }
     }
 }
@@ -379,27 +385,87 @@ impl Library {
         out
     }
 
-    /// Append unless the track (by video ID or as the same song) is already
-    /// queued. Returns false when it was a duplicate and nothing changed.
+    /// Append to the user section (before autoplay). False if already queued.
     pub fn add_to_queue(&mut self, track: &TrackItem) -> bool {
-        if self.queue.iter().any(|t| crate::track::same_song(t, track)) {
+        let mut q = crate::queue::Queue {
+            items: std::mem::take(&mut self.queue),
+            index: None,
+            rec_start: self.autoplay_from,
+            ..crate::queue::Queue::new()
+        };
+        if let Some(rs) = self.autoplay_from {
+            for t in q.items.iter().skip(rs) {
+                q.generated.insert(t.video_id.clone());
+            }
+        }
+        if q.items.iter().any(|t| crate::track::same_song(t, track)) {
+            self.queue = q.items;
             return false;
         }
-        self.queue.push(track.clone());
+        q.insert(track.clone(), false, true);
+        self.autoplay_from = q.rec_start;
+        self.queue = q.items;
         true
     }
 
-    /// Insert after queue position `after_pos` (None = front of queue).
-    /// Position-based, not ID-based: duplicates must not confuse it.
-    /// Returns false when the track is already queued (deduped).
-    pub fn play_next(&mut self, track: &TrackItem, after_pos: Option<usize>) -> bool {
-        if self.queue.iter().any(|t| crate::track::same_song(t, track)) {
-            return false;
+    /// Play next: insert after current (EchoMusic pin). Returns final index.
+    pub fn play_next(&mut self, track: &TrackItem, after_pos: Option<usize>) -> Option<usize> {
+        let mut q = crate::queue::Queue {
+            items: std::mem::take(&mut self.queue),
+            index: after_pos,
+            rec_start: self.autoplay_from,
+            ..crate::queue::Queue::new()
+        };
+        if let Some(rs) = self.autoplay_from {
+            for t in q.items.iter().skip(rs) {
+                q.generated.insert(t.video_id.clone());
+            }
         }
-        let idx = after_pos.map(|i| i + 1).unwrap_or(0);
-        let idx = idx.min(self.queue.len());
-        self.queue.insert(idx, track.clone());
-        true
+        // Move an already-queued copy of the song instead of duplicating it
+        // (YouTube Music / Spotify behavior).
+        if let Some(existing) = q
+            .items
+            .iter()
+            .position(|t| crate::track::same_song(t, track))
+        {
+            if !q.remove_at(existing) {
+                // The same song is the current track; nothing to move.
+                self.autoplay_from = q.rec_start;
+                self.queue = q.items;
+                return Some(existing);
+            }
+        }
+        let pos = q.insert(track.clone(), true, true);
+        self.autoplay_from = q.rec_start;
+        self.queue = q.items;
+        Some(pos)
+    }
+
+    /// Replace the queue (playlist/album/play-now). Clears autoplay.
+    pub fn replace_queue(&mut self, tracks: Vec<TrackItem>, start: usize) -> usize {
+        if tracks.is_empty() {
+            self.queue.clear();
+            self.autoplay_from = None;
+            return 0;
+        }
+        let start = start.min(tracks.len() - 1);
+        let item = tracks[start].clone();
+        let mut q = crate::queue::Queue::new();
+        q.replace(&item, tracks, start, "");
+        self.autoplay_from = None;
+        let idx = q.index.unwrap_or(0);
+        self.queue = q.items;
+        idx
+    }
+
+    /// Drop the radio/autoplay tail only.
+    pub fn clear_autoplay(&mut self) {
+        if let Some(af) = self.autoplay_from {
+            if af < self.queue.len() {
+                self.queue.truncate(af);
+            }
+            self.autoplay_from = None;
+        }
     }
 
     pub fn push_recent_search(&mut self, query: &str) {
@@ -434,6 +500,7 @@ impl Library {
         prefix
     }
 
+    #[cfg(test)]
     pub fn queue_index_of(&self, video_id: &str) -> Option<usize> {
         self.queue.iter().position(|t| t.video_id == video_id)
     }
@@ -618,18 +685,19 @@ mod tests {
         lib.record_history(&sample(), 99);
         assert_eq!(lib.history.len(), 1);
         assert_eq!(lib.history[0].played_at, 99);
-        // Dedupe: the same video ID never enters the queue twice.
-        assert!(!lib.play_next(&sample(), None));
+        // add_to_queue still dedupes; play_next moves an existing entry
+        // (YouTube Music / Spotify) instead of rejecting it.
+        assert!(lib.play_next(&sample(), None).is_some());
         assert!(!lib.add_to_queue(&sample()));
         assert_eq!(lib.queue.len(), 1);
         let mut other = sample();
         other.video_id = "def456".to_string();
         other.title = "Don't Look Back in Anger".to_string();
         other.duration_secs = Some(276);
-        assert!(lib.play_next(&other, None));
+        assert_eq!(lib.play_next(&other, None), Some(0));
         assert_eq!(lib.queue.len(), 2);
         // A re-upload of the same song under a different video ID is
-        // deduped too (normalized title+artist, duration within 2 s).
+        // deduped by add_to_queue (normalized title+artist, duration within 2 s).
         let mut dup = sample();
         dup.video_id = "ghi789".to_string();
         dup.duration_secs = Some(260);

@@ -7,18 +7,13 @@ use crate::{
     F_PLAYLIST_BASE, F_QUEUE, F_SEARCH, F_SETTINGS,
 };
 
-/// Height reserved at the rail's bottom for the vertical player. Must
-/// cover the drawn block (spacing zeroed inside it) or its last row clips
-/// outside the panel; a few points of slack read as bottom padding.
-pub(crate) const RAIL_PLAYER_H: f32 = 250.0;
-
 fn nav_icon(label: &str) -> Icon {
     match label {
         "Home" => Icon::Home,
         "Search" => Icon::Search,
-        "Now Playing" => Icon::Photo,
-        "Queue" => Icon::Layers,
-        "Lyrics" => Icon::Music,
+        "Now Playing" => Icon::NowPlaying,
+        "Queue" => Icon::Queue,
+        "Lyrics" => Icon::Lyrics,
         "Favorites" => Icon::Heart,
         "Downloads" => Icon::Download,
         "Settings" => Icon::Sliders,
@@ -77,7 +72,7 @@ fn nav_row(ui: &mut Ui, label: &str, selected: bool, openness: f32, highlight: b
     // its size grows as the panel collapses.
     let left_x = r.min.x + 18.0;
     let icon_x = r.center().x + (left_x - r.center().x) * openness;
-    let icon_size = 15.0 + 5.0 * compact;
+    let icon_size = 15.0 + 9.0 * compact;
     let icon_color = if selected {
         pal.accent
     } else if resp.hovered() {
@@ -162,7 +157,7 @@ fn playlist_row(
         }
         None => {
             p.fill(art_rect, Corner::Radius(5.0), pal.surface_raised);
-            p.icon(art_rect.center(), 11.0, Icon::Music, pal.text_tertiary);
+            p.icon(art_rect.center(), 13.0, Icon::Music, pal.text_tertiary);
         }
     }
     if openness > 0.05 {
@@ -187,24 +182,9 @@ impl OopyloApp {
         // on this one number, so the content collapses with the panel
         // instead of vanishing at the end.
         let openness = ((side.width() - crate::RAIL_W) / 88.0).clamp(0.0, 1.0);
-        // Rail-player transport guards, matching the floating bar: prev/
-        // next stay disabled (dimmed) when there is nowhere to go, and a
-        // failed track offers Retry in place of shuffle/repeat.
-        let can_prev = self.can_go_previous();
-        let can_next = self.can_go_next();
-        let show_retry = self.show_retry();
         let mut playlist_clicked: Option<usize> = None;
         let mut new_playlist = false;
         let mut nav_clicked: Option<usize> = None;
-        // Vertical rail player actions (applied after the panel draws).
-        let mut vp_play = false;
-        let mut vp_next = false;
-        let mut vp_prev = false;
-        let mut vp_shuffle = false;
-        let mut vp_repeat = false;
-        let mut vp_retry = false;
-        let mut vp_seek_live: Option<f32> = None;
-        let mut vp_seek_req: Option<f32> = None;
 
         Panel::new("side", side)
             .material(theme::panel_material(self.settings.appearance.style, &pal))
@@ -257,18 +237,7 @@ impl OopyloApp {
                 }
                 // The pinned Settings row is 28pt open / 40pt in the rail.
                 let settings_h = 28.0 + 12.0 * (1.0 - openness);
-                // Vertical player zone: grows in over the last third of the
-                // collapse (and shrinks back out on expand), after the
-                // capsule has morphed most of the way into the rail, so the
-                // hand-over reads as one continuous liquid move.
-                let rail_zone_t = if self.compact_player {
-                    ((0.35 - openness) / 0.35).clamp(0.0, 1.0)
-                } else {
-                    0.0
-                };
-                let body_h =
-                    (ui.available_height() - 4.0 - settings_h - 8.0 - RAIL_PLAYER_H * rail_zone_t)
-                        .max(0.0);
+                let body_h = (ui.available_height() - 4.0 - settings_h - 8.0).max(0.0);
                 // Entries are painted first, then one sliding highlight is
                 // drawn over the selected row's animated position.
                 let mut entries: Vec<(Rect, usize)> = Vec::new();
@@ -394,231 +363,6 @@ impl OopyloApp {
                 // Breathing room below the pinned row so its highlight
                 // clears the panel's rounded bottom corner.
                 ui.space(6.0);
-
-                // Vertical player: in the settled rail the horizontal
-                // capsule is replaced by a stacked player filling the
-                // space at the sidebar's bottom — artwork, track, seek,
-                // times, big play, prev/next, shuffle/repeat. Every control
-                // keeps a tooltip (accessible) and applies after the panel.
-                if rail_zone_t > 0.02 {
-                    ui.opacity = rail_zone_t;
-                    // Stack edge-to-edge: the default inter-widget spacing
-                    // would push the last row outside the panel.
-                    ui.spacing = 0.0;
-                    ui.space(8.0);
-                    let cur = self.current_track.clone();
-                    let dur = cur
-                        .as_ref()
-                        .and_then(|t| t.duration_secs)
-                        .map(|s| s as f32)
-                        .or_else(|| self.audio.total_duration().map(|d| d.as_secs_f32()))
-                        .unwrap_or(0.0)
-                        .max(1.0);
-                    let playing = matches!(
-                        self.transport.state,
-                        crate::transport::Transport::Playing
-                            | crate::transport::Transport::Buffering
-                    );
-                    let content_w = ui.available_width();
-                    // Artwork (click → Now Playing).
-                    ui.horizontal_centered(|ui| {
-                        let r = ui.allocate_response(vec2(36.0, 36.0), Sense::Click);
-                        let mut p = ui.painter();
-                        match cur
-                            .as_ref()
-                            .and_then(|t| self.artwork.get(&t.video_id).copied())
-                        {
-                            Some(id) => {
-                                p.image(
-                                    r.rect,
-                                    Corner::Radius(8.0),
-                                    id,
-                                    rect(0.0, 0.0, 1.0, 1.0),
-                                    Color::WHITE,
-                                );
-                            }
-                            None => {
-                                p.fill(r.rect, Corner::Radius(8.0), pal.surface_raised);
-                                p.icon(r.rect.center(), 18.0, Icon::Music, pal.text_tertiary);
-                            }
-                        }
-                        if r.clicked() && cur.is_some() {
-                            nav_clicked = Some(F_NOWPLAYING);
-                        }
-                    });
-                    ui.space(6.0);
-                    // Title + artist, centered and fitted to the rail by
-                    // measured width (CJK-safe).
-                    let title_style = TextStyle::new(theme::TYPE_11).weight(Weight::Semibold);
-                    let artist_style = TextStyle::new(theme::TYPE_11);
-                    let text_w = (content_w - 2.0).max(16.0);
-                    let title_text = cur
-                        .as_ref()
-                        .map(|t| crate::rows::fit_text(ui, &t.title, &title_style, text_w))
-                        .unwrap_or_else(|| "No track".to_string());
-                    let artist_text = cur
-                        .as_ref()
-                        .map(|t| crate::rows::fit_text(ui, &t.artist, &artist_style, text_w))
-                        .unwrap_or_default();
-                    let tl = ui.layout_text(&title_text, &title_style);
-                    let al = ui.layout_text(&artist_text, &artist_style);
-                    let text_resp = ui.allocate_response(vec2(content_w, 29.0), Sense::Click);
-                    {
-                        let mut p = ui.painter();
-                        p.text(
-                            vec2(
-                                text_resp.rect.center().x - tl.size.x / 2.0,
-                                text_resp.rect.min.y,
-                            ),
-                            &tl,
-                            pal.text_primary,
-                        );
-                        if !artist_text.is_empty() {
-                            p.text(
-                                vec2(
-                                    text_resp.rect.center().x - al.size.x / 2.0,
-                                    text_resp.rect.min.y + 15.0,
-                                ),
-                                &al,
-                                pal.text_tertiary,
-                            );
-                        }
-                    }
-                    if text_resp.clicked() && cur.is_some() {
-                        nav_clicked = Some(F_NOWPLAYING);
-                    }
-                    ui.space(6.0);
-                    // Seek strip + elapsed/total row.
-                    ui.horizontal_centered(|ui| {
-                        let sctx = self.seek_ctx(pal.calm);
-                        let seek = crate::seek_bar::seek_line(
-                            ui,
-                            &pal,
-                            &mut self.seek_secs,
-                            dur,
-                            content_w,
-                            22.0,
-                            false,
-                            &sctx,
-                        );
-                        self.seek_dragging = seek.dragging;
-                        vp_seek_live =
-                            crate::player_ui::throttle_seek(self.last_scrub_seek, seek.live);
-                        if let Some(s) = seek.released {
-                            vp_seek_req = Some(s);
-                        }
-                    });
-                    ui.space(3.0);
-                    // Both labels only when the rail column can hold them:
-                    // "2:34"+"5:16" overlapped into "2:345:16" at 44pt.
-                    let elapsed = crate::track::format_time(self.seek_secs as u32);
-                    let total = crate::track::format_time(dur as u32);
-                    if content_w >= 56.0 {
-                        ui.horizontal(|ui| {
-                            ui.caption(&elapsed);
-                            ui.horizontal_right(|ui| {
-                                ui.caption(&total);
-                            });
-                        });
-                    } else {
-                        ui.horizontal_centered(|ui| {
-                            ui.caption(&elapsed);
-                        });
-                    }
-                    ui.space(8.0);
-                    // Play / pause: the one big, easy target (shared
-                    // morph button; dimmed + disabled with no track).
-                    ui.horizontal_centered(|ui| {
-                        let motion = self.motion();
-                        let b = crate::player_ui::play_button(
-                            ui,
-                            &pal,
-                            &motion,
-                            "rail-play-morph",
-                            playing,
-                            cur.is_some(),
-                            36.0,
-                            36.0,
-                        );
-                        if b.clicked() {
-                            vp_play = true;
-                        }
-                    });
-                    ui.space(4.0);
-                    // Previous / next (shared guarded step buttons).
-                    let pair_btn = (content_w / 2.0).floor().clamp(18.0, 28.0);
-                    ui.horizontal_centered(|ui| {
-                        if crate::player_ui::step_button(
-                            ui,
-                            &pal,
-                            can_prev,
-                            Icon::Backward,
-                            "Previous",
-                            pair_btn,
-                            16.0,
-                        )
-                        .clicked()
-                        {
-                            vp_prev = true;
-                        }
-                        if crate::player_ui::step_button(
-                            ui,
-                            &pal,
-                            can_next,
-                            Icon::Forward,
-                            "Next",
-                            pair_btn,
-                            16.0,
-                        )
-                        .clicked()
-                        {
-                            vp_next = true;
-                        }
-                    });
-                    ui.space(4.0);
-                    if show_retry {
-                        // Failed playback: Retry takes this row (same
-                        // height, so the reserved rail zone never grows
-                        // and nothing clips) while shuffle/repeat pause.
-                        ui.horizontal_centered(|ui| {
-                            if ui.add(Button::new("Retry").small().prominent()).clicked() {
-                                vp_retry = true;
-                            }
-                        });
-                    } else {
-                        // Shuffle / repeat (shared buttons, repeat-one
-                        // badge included).
-                        ui.horizontal_centered(|ui| {
-                            let view = crate::player_ui::TransportView {
-                                shuffle: self.library.shuffle,
-                                repeat_active: self.library.repeat || self.library.repeat_all,
-                                repeat_one: self.library.repeat,
-                                can_prev,
-                                can_next,
-                                has_current: cur.is_some(),
-                                playing,
-                            };
-                            if crate::player_ui::shuffle_button(
-                                ui,
-                                &pal,
-                                view.shuffle,
-                                pair_btn,
-                                15.0,
-                            )
-                            .clicked()
-                            {
-                                vp_shuffle = true;
-                            }
-                            if crate::player_ui::repeat_button(ui, &pal, &view, pair_btn, 15.0)
-                                .clicked()
-                            {
-                                vp_repeat = true;
-                            }
-                        });
-                    }
-                    ui.space(6.0);
-                    ui.opacity = 1.0;
-                }
             });
 
         if let Some(folder) = nav_clicked {
@@ -647,26 +391,6 @@ impl OopyloApp {
             self.folder = F_PLAYLIST_BASE + self.library.playlists.len() - 1;
             self.save_library();
         }
-        // Vertical rail player actions.
-        if vp_play {
-            self.toggle_playback();
-        }
-        if vp_retry {
-            self.retry_failed_track();
-        }
-        if vp_next {
-            self.next_track(true);
-        }
-        if vp_prev {
-            self.prev_track();
-        }
-        if vp_shuffle {
-            self.toggle_shuffle();
-        }
-        if vp_repeat {
-            self.cycle_repeat();
-        }
-        crate::player_ui::apply_seek(self, vp_seek_live, vp_seek_req);
     }
 
     fn nav_items(&self) -> [(usize, &'static str); 5] {

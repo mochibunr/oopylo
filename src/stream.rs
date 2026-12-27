@@ -42,6 +42,8 @@ struct State {
     fetch_pos: u64,
     /// Last position the reader asked for; the fetcher stays near it.
     playhead: u64,
+    /// Bumped on every reader seek, so a stale download can be dropped.
+    seek_gen: u64,
     status: BufferStatus,
     aborted: bool,
 }
@@ -66,9 +68,10 @@ impl FetchTask {
     }
 }
 
-/// Bytes requested per fetch. 256 KiB keeps the first audio playing quickly
-/// while giving the decoder room to run ahead of a slow link.
-const CHUNK: u64 = 256 * 1024;
+/// Bytes requested per fetch. 384 KiB fills the ahead buffer faster on
+/// typical broadband while still keeping the first response small enough
+/// that the decoder header arrives in one round-trip.
+const CHUNK: u64 = 384 * 1024;
 
 impl StreamBuffer {
     /// Create the buffer and its spool file. Any previous spool at the same
@@ -88,6 +91,7 @@ impl StreamBuffer {
                 total: None,
                 fetch_pos: 0,
                 playhead: 0,
+                seek_gen: 0,
                 status: BufferStatus::Filling,
                 aborted: false,
             }),
@@ -362,6 +366,7 @@ impl Seek for BufferReader {
             let mut st = self.shared.lock();
             st.playhead = target;
             st.fetch_pos = target;
+            st.seek_gen += 1;
         }
         self.shared.cv.notify_all();
         Ok(target)
@@ -382,6 +387,29 @@ impl Fetcher {
             shared: Arc::clone(shared),
             file,
         })
+    }
+
+    pub fn seek_generation(&self) -> u64 {
+        self.shared.lock().seek_gen
+    }
+
+    /// True when the download of `task` is no longer worth finishing: the
+    /// buffer was dropped, or a seek moved somewhere it cannot serve.
+    pub fn should_abandon(&self, task: FetchTask, generation: u64) -> bool {
+        let st = self.shared.lock();
+        if st.aborted {
+            return true;
+        }
+        if st.seek_gen == generation {
+            return false;
+        }
+        let at = st.playhead;
+        let buffered = st
+            .ranges
+            .range(..=at)
+            .next_back()
+            .is_some_and(|(_, &e)| e > at);
+        !buffered && (at < task.start || at > task.end)
     }
 
     /// Next range to fetch, or None when there is nothing to do now:
@@ -776,10 +804,13 @@ mod harness {
 
     #[test]
     fn harness_recovers_from_403_by_resolving_again() {
+        // Inject a one-shot 403 on the very first range (start >= 0), then
+        // clear the fault so the retry after "re-resolve" succeeds. This is
+        // independent of CHUNK size: any body length exercises recovery.
         let data = body(300 * 1024);
         let server = TestServer::start(data.clone());
         server.set_faults(Faults {
-            status_after: Some((64 * 1024, 403)),
+            status_after: Some((0, 403)),
             once: true,
             ..Default::default()
         });
@@ -794,7 +825,11 @@ mod harness {
         let mut reader = buf.reader().unwrap();
         let got = read_all(&mut reader, data.len());
         assert_eq!(got, data, "every byte must survive the 403 recovery");
-        assert!(resolves.load(Ordering::Relaxed) >= 1, "URL was re-resolved");
+        assert!(
+            resolves.load(Ordering::Relaxed) >= 1,
+            "URL was re-resolved (got {})",
+            resolves.load(Ordering::Relaxed)
+        );
         let _ = fetcher.join();
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }

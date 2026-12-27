@@ -5,8 +5,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use innertube_rs::{
     FormatFilter, FormatType, Innertube, MusicHomeItem, MusicResponsiveListItemNode,
-    MusicSearchFilter, MusicTrackItem, NodeListExt, PlaylistPanelVideoNode, QualityPreference,
-    SessionOptions,
+    MusicSearchFilter, MusicTrackItem, NodeListExt, QualityPreference, SessionOptions,
 };
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 
@@ -61,7 +60,7 @@ pub enum Command {
     /// `round` rotates the batch so replaying the same song yields a
     /// different set of additions each time; `taste` is the user's strongest
     /// artists (normalized key, weight) from the local library.
-    Related(TrackItem, u64, Vec<(String, u32)>),
+    Related(TrackItem, u64, Vec<(String, u32)>, bool),
     /// Replace the persisted sibling overrides: (original video id, the
     /// video id the user chose to play instead). Stream resolution, the
     /// cache and downloads use the chosen source; track identity in the
@@ -111,6 +110,8 @@ pub enum Event {
         rgba: Vec<u8>,
     },
     Failed(String),
+    /// An album or artist page failed to load; playback is unaffected.
+    BrowseFailed(String),
     StreamOpened {
         video_id: String,
         buffer: Arc<StreamBuffer>,
@@ -359,10 +360,15 @@ type Overrides = Arc<std::sync::Mutex<std::collections::HashMap<String, String>>
 /// the same song serves fresh material instead of the same batch.
 type ServedMemory = Arc<std::sync::Mutex<std::collections::HashMap<String, Vec<String>>>>;
 
-/// Per-seed continuation of the YT Music automix radio: (token, queue
-/// playlist id). Each request pages deeper into the same radio, so replays
-/// keep yielding new songs.
-type RadioTokens = Arc<std::sync::Mutex<std::collections::HashMap<String, (String, String)>>>;
+/// A YT Music radio that can be continued: its queue playlist, the next
+/// page token and the songs it has produced.
+struct RadioSession {
+    playlist: String,
+    token: String,
+    members: std::collections::HashSet<String>,
+}
+
+type RadioSessions = Arc<std::sync::Mutex<Vec<RadioSession>>>;
 
 /// The video id actually played for `id`: the user's override when one
 /// exists, otherwise the id itself.
@@ -402,15 +408,20 @@ async fn resolve_stream_url(
     let started = Instant::now();
     let url = match yt.get_stream_url(video_id, &audio_filter()).await {
         Ok(u) if !yt_dlp_stream_url_available() || stream_url_answers(&u).await => u,
-        // Refused on the first byte: prefer yt-dlp's URL when it has one.
-        Ok(u) => yt_dlp_stream_url(video_id).await.unwrap_or(u),
-        Err(e) => match yt_dlp_stream_url(video_id).await {
-            Some(u) => {
-                logging::audio_always(format!("innertube resolve failed ({e}); using yt-dlp"));
-                u
+        // Refused or failed: anonymous visionOS player, then yt-dlp.
+        primary => {
+            let mut fallback = match anon_player_url(video_id).await {
+                Some(u) if stream_url_answers(&u).await => Some(u),
+                _ => None,
+            };
+            if fallback.is_none() {
+                fallback = yt_dlp_stream_url(video_id).await;
             }
-            None => return Err(format!("stream resolve: {e}")),
-        },
+            match (fallback, primary) {
+                (Some(u), _) | (None, Ok(u)) => u,
+                (None, Err(e)) => return Err(format!("stream resolve: {e}")),
+            }
+        }
     };
     if let Ok(mut c) = cache.lock() {
         c.insert(
@@ -423,6 +434,85 @@ async fn resolve_stream_url(
         started.elapsed().as_millis()
     ));
     Ok(url)
+}
+
+const VISIONOS_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15";
+
+/// Anonymous InnerTube call as the visionOS client, which answers with
+/// direct (uncyphered) audio URLs. Client identity follows EchoMusic.
+async fn anon_call(
+    endpoint: &str,
+    visitor: Option<&str>,
+    mut payload: serde_json::Value,
+) -> Option<serde_json::Value> {
+    payload["context"] = serde_json::json!({ "client": {
+        "clientName": "VISIONOS", "clientVersion": "1.02",
+        "deviceMake": "Apple", "deviceModel": "RealityDevice17,1",
+        "osName": "visionOS", "osVersion": "26.5.23O471",
+        "userAgent": VISIONOS_UA, "hl": "en", "gl": "US",
+    }});
+    if let Some(v) = visitor {
+        payload["context"]["client"]["visitorData"] = serde_json::json!(v);
+    }
+    let mut req = stream_client()
+        .post(format!(
+            "https://music.youtube.com/youtubei/v1/{endpoint}?prettyPrint=false"
+        ))
+        .timeout(Duration::from_secs(8))
+        .header("Content-Type", "application/json")
+        .header("User-Agent", VISIONOS_UA)
+        .header("Origin", "https://music.youtube.com")
+        .header("X-YouTube-Client-Name", "101")
+        .header("X-YouTube-Client-Version", "1.02");
+    if let Some(v) = visitor {
+        req = req.header("X-Goog-Visitor-Id", v);
+    }
+    let text = req
+        .body(payload.to_string())
+        .send()
+        .await
+        .ok()?
+        .text()
+        .await
+        .ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+async fn anon_player_url(video_id: &str) -> Option<String> {
+    let visit = anon_call("visitor_id", None, serde_json::json!({})).await?;
+    let visitor = visit.pointer("/responseContext/visitorData")?.as_str()?;
+    let player = anon_call(
+        "player",
+        Some(visitor),
+        serde_json::json!({ "videoId": video_id, "contentCheckOk": true, "racyCheckOk": true }),
+    )
+    .await?;
+    if player.pointer("/playabilityStatus/status")?.as_str()? != "OK" {
+        return None;
+    }
+    let formats: Vec<crate::ytm::AudioCandidate> = player
+        .pointer("/streamingData/adaptiveFormats")?
+        .as_array()?
+        .iter()
+        .filter_map(|f| {
+            let mime = f.get("mimeType")?.as_str()?;
+            // The decoder has no Opus support: AAC in MP4 only.
+            if !mime.starts_with("audio/mp4") {
+                return None;
+            }
+            Some(crate::ytm::AudioCandidate {
+                url: f.get("url")?.as_str()?.to_string(),
+                bitrate: f.get("bitrate").and_then(|b| b.as_i64()).unwrap_or(0) as i32,
+                mime: mime.to_string(),
+                is_drc: f.get("isDrc").and_then(|b| b.as_bool()).unwrap_or(false),
+                default_track: f
+                    .pointer("/audioTrack/audioIsDefault")
+                    .and_then(|b| b.as_bool())
+                    .unwrap_or(true),
+            })
+        })
+        .collect();
+    crate::ytm::pick_audio_stream(&formats).map(|f| f.url.clone())
 }
 
 async fn stream_url_answers(url: &str) -> bool {
@@ -450,7 +540,13 @@ fn backoff(attempt: u32) -> Duration {
 /// Browser-like client for googlevideo range requests. The innertube
 /// session client 403s on some stream URLs; the old range reader used this
 /// UA successfully, so the stream fetch keeps it.
+/// One shared client, so range requests reuse warm TLS connections.
 fn stream_client() -> reqwest::Client {
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    CLIENT.get_or_init(build_stream_client).clone()
+}
+
+fn build_stream_client() -> reqwest::Client {
     reqwest::Client::builder()
         .timeout(Duration::from_secs(30))
         .connect_timeout(Duration::from_secs(10))
@@ -495,6 +591,11 @@ async fn fetch_stream(
     // server that keeps serving a few bytes between 403s would otherwise
     // reset `failures` forever and the UI could sit in "Reconnecting…".
     let mut reconnects = 0u32;
+    // Transport errors get their own, longer budget: a short Wi-Fi drop
+    // must not end the song.
+    let mut net_failures = 0u32;
+    // Size of the encoding being spooled; a different one must not be spliced in.
+    let mut known_total: Option<u64> = None;
     // A fresh URL may point at a different encoding; never cache a splice.
     let mut reresolved = false;
     let client = stream_client();
@@ -507,6 +608,7 @@ async fn fetch_stream(
             continue;
         };
         let started = Instant::now();
+        let generation = fetcher.seek_generation();
         let resp = client
             .get(&url)
             .header("Range", format!("bytes={}-{}", task.start, task.end))
@@ -516,6 +618,16 @@ async fn fetch_stream(
             Ok(resp) => {
                 let status = resp.status();
                 if let Some(total) = parse_content_range_total(resp.headers()) {
+                    if status.is_success() && known_total.is_some_and(|k| k != total) {
+                        if let Ok(mut c) = url_cache.lock() {
+                            c.remove(&video_id);
+                        }
+                        fetcher.fail("stream changed encoding".to_string());
+                        break;
+                    }
+                    if status.is_success() {
+                        known_total = Some(total);
+                    }
                     fetcher.set_total(total);
                 }
                 if status.as_u16() == 416 {
@@ -548,7 +660,8 @@ async fn fetch_stream(
                         started.elapsed().as_millis(),
                         body.chars().take(160).collect::<String>()
                     ));
-                    if failures > 3 {
+                    let rejected = matches!(status.as_u16(), 401 | 403 | 410);
+                    if !rejected && failures > 6 {
                         fetcher.fail(format!("stream fetch failed: {status}"));
                         break;
                     }
@@ -572,16 +685,15 @@ async fn fetch_stream(
                         // always right (measured 2026-12-21: one yt-dlp URL
                         // 403'd even at byte 0 while another passed 1 MiB,
                         // and a fresh innertube URL served the whole file).
-                        let fresh = if failures % 2 == 1 && yt_dlp_stream_url_available() {
-                            match yt_dlp_stream_url(&video_id).await {
-                                Some(u) => {
-                                    logging::audio_always("re-resolved stream URL via yt-dlp");
-                                    Ok(u)
-                                }
-                                None => resolve_stream_url(&yt, &video_id, &url_cache).await,
-                            }
-                        } else {
-                            resolve_stream_url(&yt, &video_id, &url_cache).await
+                        // Rotate resolvers: none is always right.
+                        let other = match reconnects % 3 {
+                            1 => anon_player_url(&video_id).await,
+                            2 => yt_dlp_stream_url(&video_id).await,
+                            _ => None,
+                        };
+                        let fresh = match other {
+                            Some(u) => Ok(u),
+                            None => resolve_stream_url(&yt, &video_id, &url_cache).await,
                         };
                         match fresh {
                             Ok(fresh) => {
@@ -601,45 +713,73 @@ async fn fetch_stream(
                     fetcher.wait_for_work(backoff(failures));
                     continue;
                 }
-                match resp.bytes().await {
-                    Ok(bytes) if !bytes.is_empty() => {
-                        logging::audio(format!(
-                            "range {}..{} status {} bytes {} in {} ms",
-                            task.start,
-                            task.start + bytes.len() as u64,
-                            status,
-                            bytes.len(),
-                            started.elapsed().as_millis()
-                        ));
-                        if let Err(e) = fetcher.write(task, &bytes) {
-                            fetcher.fail(format!("spool write: {e}"));
+                // Spool each network chunk as it arrives, so the decoder can
+                // start long before the whole range has downloaded.
+                let mut resp = resp;
+                let mut got = 0u64;
+                let mut abandoned = false;
+                let mut write_error = None;
+                loop {
+                    let start = task.start + got;
+                    if start > task.end {
+                        break;
+                    }
+                    match resp.chunk().await {
+                        Ok(Some(bytes)) => {
+                            let part = crate::stream::FetchTask {
+                                start,
+                                end: task.end,
+                            };
+                            if let Err(e) = fetcher.write(part, &bytes) {
+                                write_error = Some(e);
+                                break;
+                            }
+                            got += bytes.len() as u64;
+                            if fetcher.should_abandon(task, generation) {
+                                abandoned = true;
+                                break;
+                            }
+                        }
+                        Ok(None) => break,
+                        Err(e) => {
+                            logging::audio_always(format!("range {start} body error: {e}"));
                             break;
                         }
-                        failures = 0;
-                        // A real chunk clears the reconnect streak; tiny
-                        // trickles do not.
-                        if bytes.len() as u64 >= 64 * 1024 {
-                            reconnects = 0;
-                        }
                     }
-                    _ => {
-                        failures += 1;
-                        if failures > 3 {
-                            fetcher.fail("stream body ended early");
-                            break;
-                        }
-                        fetcher.wait_for_work(backoff(failures));
+                }
+                if let Some(e) = write_error {
+                    fetcher.fail(format!("spool write: {e}"));
+                    break;
+                }
+                logging::audio(format!(
+                    "range {} got {got} bytes in {} ms",
+                    task.start,
+                    started.elapsed().as_millis()
+                ));
+                if got > 0 {
+                    failures = 0;
+                    net_failures = 0;
+                    // A real chunk clears the reconnect streak; trickles do not.
+                    if got >= 64 * 1024 {
+                        reconnects = 0;
                     }
+                } else if !abandoned {
+                    failures += 1;
+                    if failures > 6 {
+                        fetcher.fail("stream body ended early".to_string());
+                        break;
+                    }
+                    fetcher.wait_for_work(backoff(failures));
                 }
             }
             Err(e) => {
-                failures += 1;
+                net_failures += 1;
                 logging::audio_always(format!("range {} network error: {e}", task.start));
-                if failures > 3 {
+                if net_failures > 8 {
                     fetcher.fail(format!("stream network error: {e}"));
                     break;
                 }
-                fetcher.wait_for_work(backoff(failures));
+                fetcher.wait_for_work(backoff(net_failures));
             }
         }
     }
@@ -1067,40 +1207,120 @@ fn find_panel(v: &serde_json::Value) -> Option<&serde_json::Value> {
     find_key(v, "playlistPanelRenderer").or_else(|| find_key(v, "playlistPanelContinuation"))
 }
 
+/// Concatenated text of a `{runs:[..]}` or `{simpleText}` value.
+fn run_text(v: &serde_json::Value) -> String {
+    match v.get("runs").and_then(|r| r.as_array()) {
+        Some(runs) => runs
+            .iter()
+            .filter_map(|r| r.get("text").and_then(|t| t.as_str()))
+            .collect(),
+        None => v
+            .get("simpleText")
+            .and_then(|t| t.as_str())
+            .unwrap_or("")
+            .to_string(),
+    }
+}
+
+/// One queue panel entry. Songs that also have a video version arrive
+/// wrapped in `playlistPanelVideoWrapperRenderer`.
+fn track_from_panel(entry: &serde_json::Value) -> Option<TrackItem> {
+    let r = entry.get("playlistPanelVideoRenderer").or_else(|| {
+        entry.pointer(
+            "/playlistPanelVideoWrapperRenderer/primaryRenderer/playlistPanelVideoRenderer",
+        )
+    })?;
+    let video_id = r.get("videoId")?.as_str()?.to_string();
+    let title = r.get("title").map(run_text).unwrap_or_default();
+    if title.trim().is_empty() {
+        return None;
+    }
+    let duration = r.get("lengthText").map(run_text).filter(|d| !d.is_empty());
+    let duration_secs = duration.as_deref().and_then(TrackItem::parse_duration);
+    if duration_secs.is_some_and(|s| !(45..=1200).contains(&s)) {
+        return None;
+    }
+    // The byline reads "Artist • Album • Year": only the first part is the artist.
+    let byline = r.get("longBylineText").or_else(|| r.get("shortBylineText"));
+    let text = byline.map(run_text).unwrap_or_default();
+    let artist = text.split('•').next().unwrap_or("").trim().to_string();
+    let (mut artist_id, mut album, mut album_id) = (None, None, None);
+    for run in byline
+        .and_then(|b| b.get("runs"))
+        .and_then(|r| r.as_array())
+        .into_iter()
+        .flatten()
+    {
+        let Some(id) = run
+            .pointer("/navigationEndpoint/browseEndpoint/browseId")
+            .and_then(|v| v.as_str())
+        else {
+            continue;
+        };
+        if crate::ytm::is_album_id(id) {
+            album = run.get("text").and_then(|t| t.as_str()).map(str::to_string);
+            album_id = Some(id.to_string());
+        } else if crate::ytm::is_artist_id(id) && artist_id.is_none() {
+            artist_id = Some(id.to_string());
+        }
+    }
+    let artwork = r
+        .pointer("/thumbnail/thumbnails")
+        .and_then(|t| t.as_array())
+        .and_then(|t| t.last())
+        .and_then(|t| t.get("url"))
+        .and_then(|u| u.as_str())
+        .map(str::to_string);
+    Some(TrackItem {
+        video_id,
+        title,
+        artist,
+        album,
+        album_id,
+        artist_id,
+        duration,
+        duration_secs,
+        artwork,
+    })
+}
+
+/// A real radio page keeps YouTube Music's own order: only the seed, songs
+/// already handed out and re-uploads are removed.
+fn radio_order(seed: &TrackItem, pool: Vec<TrackItem>, served: &mut Vec<String>) -> Vec<TrackItem> {
+    let mut out: Vec<TrackItem> = Vec::new();
+    for skip_served in [true, false] {
+        for t in &pool {
+            if t.video_id == seed.video_id
+                || crate::track::same_song(t, seed)
+                || (skip_served && served.contains(&t.video_id))
+                || out
+                    .iter()
+                    .any(|x| x.video_id == t.video_id || crate::track::same_song(x, t))
+            {
+                continue;
+            }
+            out.push(t.clone());
+        }
+        if out.len() >= 3 {
+            break;
+        }
+    }
+    served.extend(out.iter().map(|t| t.video_id.clone()));
+    if served.len() > 400 {
+        let excess = served.len() - 400;
+        served.drain(..excess);
+    }
+    out
+}
+
 /// Tracks, next continuation and queue playlist id from one /next response.
 fn up_next_from_raw(raw: &serde_json::Value) -> Result<UpNextPage, String> {
     let panel = find_panel(raw).ok_or_else(|| "no queue panel in the response".to_string())?;
     let items: Vec<TrackItem> = panel
         .get("contents")
         .and_then(|c| c.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(PlaylistPanelVideoNode::from_value)
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default()
-        .iter()
-        .filter(|it| !it.title.trim().is_empty())
-        .filter_map(|it| {
-            let duration_secs = it.duration.as_deref().and_then(TrackItem::parse_duration);
-            if let Some(s) = duration_secs {
-                if !(45..=1200).contains(&s) {
-                    return None;
-                }
-            }
-            Some(TrackItem {
-                video_id: it.id.clone(),
-                title: it.title.clone(),
-                artist: it.author.clone().unwrap_or_default(),
-                album: None,
-                album_id: None,
-                artist_id: None,
-                duration: it.duration.clone(),
-                duration_secs,
-                artwork: None,
-            })
-        })
-        .collect();
+        .map(|arr| arr.iter().filter_map(track_from_panel).collect())
+        .unwrap_or_default();
     let continuation = panel
         .get("continuation")
         .and_then(|c| c.as_str())
@@ -1406,6 +1626,7 @@ fn parse_lyricsfile(text: &str) -> Option<Vec<LyricLine>> {
             start: start_ms as f64 / 1000.0,
             text: line.text,
             words,
+            ..Default::default()
         });
     }
     (!out.is_empty()).then_some(out)
@@ -1507,6 +1728,7 @@ fn parse_lrc(text: &str) -> Vec<LyricLine> {
                 start,
                 text: line_text.to_string(),
                 words: words.clone(),
+                ..Default::default()
             });
         }
     }
@@ -1523,11 +1745,6 @@ mod sources;
 
 const LYRICS_UA: &str = "oopylo/0.1 (personal music client)";
 const LYRICS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
-
-/// Whether the lyrics carry word-level timings anywhere.
-fn has_word_sync(data: &LyricsData) -> bool {
-    matches!(data, LyricsData::Timed(lines) if lines.iter().any(|l| !l.words.is_empty()))
-}
 
 /// Normalized containment: "Deja Vu" matches "Deja Vu (Live)".
 fn names_overlap(want: &str, got: &str) -> bool {
@@ -1585,6 +1802,7 @@ fn ttml_text(node: roxmltree::Node) -> String {
 fn parse_ttml(text: &str) -> Option<Vec<LyricLine>> {
     let doc = roxmltree::Document::parse(text).ok()?;
     let mut out = Vec::new();
+    let mut lead_voice: Option<&str> = None;
     for p in doc
         .descendants()
         .filter(|n| n.is_element() && n.tag_name().name() == "p")
@@ -1592,6 +1810,15 @@ fn parse_ttml(text: &str) -> Option<Vec<LyricLine>> {
         let Some(start) = p.attribute("begin").and_then(parse_ttml_time) else {
             continue;
         };
+        let voice = p
+            .attributes()
+            .find(|a| a.name() == "agent")
+            .map(|a| a.value());
+        if lead_voice.is_none() {
+            lead_voice = voice;
+        }
+        let duet = voice.is_some_and(|v| v != "v1000" && Some(v) != lead_voice);
+        let (mut background, mut roman) = (String::new(), None);
         let mut words: Vec<LyricWord> = Vec::new();
         let mut space_pending = false;
         for child in p.children() {
@@ -1608,7 +1835,12 @@ fn parse_ttml(text: &str) -> Option<Vec<LyricLine>> {
             if !child.is_element() || child.tag_name().name() != "span" {
                 continue;
             }
-            if child.attributes().any(|a| a.name() == "role") {
+            if let Some(role) = child.attributes().find(|a| a.name() == "role") {
+                match role.value() {
+                    "x-bg" => background = collapse_ws(&ttml_text(child)),
+                    "x-roman" => roman = Some(collapse_ws(&ttml_text(child))),
+                    _ => {}
+                }
                 continue;
             }
             let raw = ttml_text(child);
@@ -1642,6 +1874,9 @@ fn parse_ttml(text: &str) -> Option<Vec<LyricLine>> {
             start,
             text: line_text,
             words,
+            duet,
+            background,
+            roman,
         });
     }
     if out.is_empty() {
@@ -1812,6 +2047,7 @@ fn parse_lastwave(v: &serde_json::Value, track: &TrackItem) -> Option<LyricsData
             start: start / 1000.0,
             text,
             words,
+            ..Default::default()
         });
     }
     if out.is_empty() {
@@ -1939,28 +2175,166 @@ async fn fetch_lyrics(
     } else {
         order.to_vec()
     };
-    let mut fallback: Option<LyricsData> = None;
-    for source in order {
-        let data = match source {
-            LyricsProvider::Lrclib => fetch_lrclib(client, track).await,
-            LyricsProvider::Lastwave => fetch_lastwave(client, track).await,
-            LyricsProvider::Amll => fetch_amll(client, track).await,
-            LyricsProvider::BetterLyrics => sources::fetch_better_lyrics(client, track).await,
-            LyricsProvider::Unison => sources::fetch_unison(client, track).await,
-            LyricsProvider::LyricsPlus => sources::fetch_lyrics_plus(client, track).await,
-            LyricsProvider::Kugou => sources::fetch_kugou(client, track).await,
-            LyricsProvider::YtMusic => fetch_ytmusic(yt, track).await,
+    // Ask every source at once, then read the answers in the user's order:
+    // the first with syllable timing wins, else word, line, plain.
+    let mut pending: std::collections::VecDeque<_> = order
+        .into_iter()
+        .map(|source| {
+            let (yt, track) = (yt.clone(), track.clone());
+            let word_only = WORD_MODE.lock().is_ok_and(|l| l.contains(&source));
+            tokio::spawn(async move {
+                let mut data = fetch_source(&yt, &track, source).await;
+                if let Some(d) = data.as_mut().filter(|_| word_only) {
+                    merge_syllables(d);
+                }
+                data
+            })
+        })
+        .collect();
+    let mut best: Option<(u8, LyricsData)> = None;
+    while let Some(handle) = pending.pop_front() {
+        let Ok(Some(data)) = handle.await else {
+            continue;
         };
-        if let Some(data) = data {
-            if has_word_sync(&data) {
-                return Some(data);
+        let rank = sync_rank(&data);
+        if !matches!(&best, Some((b, _)) if *b >= rank) {
+            best = Some((rank, data));
+        }
+        if rank == SYLLABLE_RANK {
+            break;
+        }
+    }
+    pending.iter().for_each(|h| h.abort());
+    let mut data = best.map(|(_, data)| data)?;
+    if ONLINE_ROMANIZATION.load(Ordering::Relaxed) {
+        if let LyricsData::Timed(lines) = &mut data {
+            romanize_online(client, lines).await;
+        }
+    }
+    Some(data)
+}
+
+const SYLLABLE_RANK: u8 = 3;
+
+/// 3 syllable, 2 word, 1 line, 0 plain or instrumental.
+fn sync_rank(data: &LyricsData) -> u8 {
+    match data {
+        LyricsData::Timed(lines) if lines.iter().any(LyricLine::has_syllables) => SYLLABLE_RANK,
+        LyricsData::Timed(lines) if lines.iter().any(|l| !l.words.is_empty()) => 2,
+        LyricsData::Timed(_) => 1,
+        _ => 0,
+    }
+}
+
+async fn fetch_source(
+    yt: &Innertube,
+    track: &TrackItem,
+    source: crate::settings::LyricsProvider,
+) -> Option<LyricsData> {
+    use crate::settings::LyricsProvider;
+    let client = &yt.session.http_client;
+    match source {
+        LyricsProvider::Lrclib => fetch_lrclib(client, track).await,
+        LyricsProvider::Lastwave => fetch_lastwave(client, track).await,
+        LyricsProvider::Amll => fetch_amll(client, track).await,
+        LyricsProvider::BetterLyrics => sources::fetch_better_lyrics(client, track).await,
+        LyricsProvider::Unison => sources::fetch_unison(client, track).await,
+        LyricsProvider::LyricsPlus => sources::fetch_lyrics_plus(client, track).await,
+        LyricsProvider::Kugou => sources::fetch_kugou(client, track).await,
+        LyricsProvider::YtMusic => fetch_ytmusic(yt, track).await,
+        LyricsProvider::BiniLyrics => sources::fetch_bini(client, track).await,
+        LyricsProvider::QqMusic => sources::fetch_qq(client, track).await,
+        LyricsProvider::NetEase => sources::fetch_netease(client, track).await,
+    }
+}
+
+static ONLINE_ROMANIZATION: AtomicBool = AtomicBool::new(false);
+static WORD_MODE: std::sync::Mutex<Vec<crate::settings::LyricsProvider>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// `online_roman` is opt-in: it sends non-Latin lyric lines to Google.
+pub fn set_lyrics_options(online_roman: bool, word_mode: &[crate::settings::LyricsProvider]) {
+    ONLINE_ROMANIZATION.store(online_roman, Ordering::Relaxed);
+    if let Ok(mut list) = WORD_MODE.lock() {
+        *list = word_mode.to_vec();
+    }
+}
+
+/// Join syllables back into whole words, for sources in word mode.
+fn merge_syllables(data: &mut LyricsData) {
+    let LyricsData::Timed(lines) = data else {
+        return;
+    };
+    for line in lines {
+        let glue = line.glue();
+        let mut words: Vec<LyricWord> = Vec::new();
+        let kept = line.words.drain(..).filter(|w| !w.text.trim().is_empty());
+        for (word, glued) in kept.zip(glue) {
+            match words.last_mut() {
+                Some(last) if glued => last.text.push_str(&word.text),
+                _ => words.push(word),
             }
-            if fallback.is_none() {
-                fallback = Some(data);
+        }
+        line.words = words;
+    }
+}
+
+/// Romanize lines that came without one, in batches joined by " | ".
+async fn romanize_online(client: &reqwest::Client, lines: &mut [LyricLine]) {
+    let wanted: Vec<usize> = (0..lines.len())
+        .filter(|&i| {
+            lines[i].roman.is_none()
+                && lines[i]
+                    .text
+                    .chars()
+                    .any(|c| c.is_alphabetic() && c >= '\u{370}')
+        })
+        .collect();
+    // Small batches keep the request URL short.
+    for batch in wanted.chunks(12) {
+        let joined = batch
+            .iter()
+            .map(|&i| lines[i].text.replace('|', " "))
+            .collect::<Vec<_>>()
+            .join(" | ");
+        let Ok(resp) = client
+            .get("https://translate.googleapis.com/translate_a/single")
+            .query(&[
+                ("client", "gtx"),
+                ("sl", "auto"),
+                ("tl", "en"),
+                ("dt", "rm"),
+                ("q", joined.as_str()),
+            ])
+            .timeout(LYRICS_TIMEOUT)
+            .send()
+            .await
+        else {
+            return;
+        };
+        let Ok(text) = resp.text().await else {
+            return;
+        };
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
+            return;
+        };
+        let roman: String = v
+            .get(0)
+            .and_then(|a| a.as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(|seg| seg.get(3).and_then(|s| s.as_str()))
+            .collect();
+        let parts: Vec<&str> = roman.split('|').map(str::trim).collect();
+        // A lost separator would misalign every line: drop the batch.
+        if parts.len() == batch.len() {
+            for (&i, part) in batch.iter().zip(parts) {
+                if !part.is_empty() {
+                    lines[i].roman = Some(part.to_string());
+                }
             }
         }
     }
-    fallback
 }
 
 /// `[mm:ss.cc]` / `<mm:ss.cc>` tag for a time in seconds.
@@ -2046,7 +2420,7 @@ pub fn spawn(cache_dir: PathBuf, downloads_dir: PathBuf, region: String) -> Prov
             // What Smart Queue already served per seed (session memory).
             let served: ServedMemory = Arc::new(std::sync::Mutex::new(Default::default()));
             // Where each seed's automix radio page left off.
-            let radio: RadioTokens = Arc::new(std::sync::Mutex::new(Default::default()));
+            let radio: RadioSessions = Arc::new(std::sync::Mutex::new(Vec::new()));
             while let Some(cmd) = cmd_rx.recv().await {
                 let yt = yt.clone();
                 let ev = ev_tx.clone();
@@ -2172,7 +2546,8 @@ pub fn spawn(cache_dir: PathBuf, downloads_dir: PathBuf, region: String) -> Prov
                                     });
                                 }
                                 Err(e) => {
-                                    let _ = ev.send(Event::Failed(format!("Album failed: {e}")));
+                                    let _ =
+                                        ev.send(Event::BrowseFailed(format!("Album failed: {e}")));
                                 }
                             }
                         }
@@ -2203,7 +2578,8 @@ pub fn spawn(cache_dir: PathBuf, downloads_dir: PathBuf, region: String) -> Prov
                                     });
                                 }
                                 Err(e) => {
-                                    let _ = ev.send(Event::Failed(format!("Artist failed: {e}")));
+                                    let _ =
+                                        ev.send(Event::BrowseFailed(format!("Artist failed: {e}")));
                                 }
                             }
                         }
@@ -2255,11 +2631,19 @@ pub fn spawn(cache_dir: PathBuf, downloads_dir: PathBuf, region: String) -> Prov
                                             tokio::spawn(async move {
                                                 fetch_stream(yt2, source2, b2, url2, uc).await
                                             });
+                                            // Wait only for enough bytes to
+                                            // build the decoder (moov + first
+                                            // frames). Larger pre-buffers
+                                            // delayed first audio without
+                                            // reducing mid-song stalls; the
+                                            // fetcher keeps filling while we
+                                            // play. 96 KiB / 4 s is enough
+                                            // for typical AAC-in-MP4 headers.
                                             let b3 = buffer.clone();
                                             let _ = tokio::task::spawn_blocking(move || {
                                                 b3.wait_prefetched(
-                                                    192 * 1024,
-                                                    Duration::from_secs(8),
+                                                    96 * 1024,
+                                                    Duration::from_secs(4),
                                                 )
                                             })
                                             .await;
@@ -2446,7 +2830,7 @@ pub fn spawn(cache_dir: PathBuf, downloads_dir: PathBuf, region: String) -> Prov
                                 map.extend(list);
                             }
                         }
-                        Command::Related(track, round, taste) => {
+                        Command::Related(track, round, taste, continue_radio) => {
                             // The YT Music related list is the real
                             // genre/vibe pool for this song (the watch-next
                             // panel proved useless live: automix errors and
@@ -2455,35 +2839,60 @@ pub fn spawn(cache_dir: PathBuf, downloads_dir: PathBuf, region: String) -> Prov
                             // 1. The real radio queue: /next with the
                             // RDAMVM playlist, paged with continuations so
                             // replays of the same song go deeper.
-                            let (token, queue_pl) = radio
-                                .lock()
-                                .ok()
-                                .and_then(|m| m.get(&track.video_id).cloned())
-                                .map(|(t, p)| (Some(t), Some(p)))
-                                .unwrap_or((None, None));
-                            match fetch_up_next_page(
+                            let session = radio.lock().ok().and_then(|m| {
+                                m.iter()
+                                    .rev()
+                                    .find(|s| continue_radio && s.members.contains(&track.video_id))
+                                    .map(|s| (s.token.clone(), s.playlist.clone()))
+                            });
+                            let (token, queue_pl) = match session {
+                                Some((t, p)) => (Some(t), Some(p)),
+                                None => (None, None),
+                            };
+                            let mut page = fetch_up_next_page(
                                 &yt,
                                 &track.video_id,
                                 token.as_deref(),
                                 queue_pl.as_deref(),
                             )
-                            .await
-                            {
+                            .await;
+                            // A stale token: start the radio over.
+                            if page.is_err() && token.is_some() {
+                                page = fetch_up_next_page(&yt, &track.video_id, None, None).await;
+                            }
+                            let mut from_radio = false;
+                            match page {
                                 Ok(page) => {
-                                    if let Some(token) = page.continuation {
-                                        if let Ok(mut m) = radio.lock() {
-                                            let queue =
-                                                page.playlist_id.or(queue_pl).unwrap_or_else(
-                                                    || format!("RDAMVM{}", track.video_id),
-                                                );
-                                            m.insert(track.video_id.clone(), (token, queue));
+                                    let playlist = page
+                                        .playlist_id
+                                        .or(queue_pl)
+                                        .unwrap_or_else(|| format!("RDAMVM{}", track.video_id));
+                                    if let (Some(token), Ok(mut m)) =
+                                        (page.continuation, radio.lock())
+                                    {
+                                        let mut members = m
+                                            .iter()
+                                            .position(|s| s.playlist == playlist)
+                                            .map(|i| m.remove(i).members)
+                                            .unwrap_or_default();
+                                        members.insert(track.video_id.clone());
+                                        members
+                                            .extend(page.tracks.iter().map(|t| t.video_id.clone()));
+                                        m.push(RadioSession {
+                                            playlist,
+                                            token,
+                                            members,
+                                        });
+                                        if m.len() > 8 {
+                                            m.remove(0);
                                         }
                                     }
-                                    pool = page.tracks;
-                                    logging::audio_always(format!(
-                                        "smart queue: {} tracks from the automix radio",
-                                        pool.len()
-                                    ));
+                                    // The first page often holds only the seed.
+                                    from_radio =
+                                        page.tracks.iter().any(|t| t.video_id != track.video_id);
+                                    if from_radio {
+                                        pool = page.tracks;
+                                    }
                                 }
                                 Err(e) => {
                                     logging::audio_always(format!("automix radio unavailable: {e}"))
@@ -2512,7 +2921,7 @@ pub fn spawn(cache_dir: PathBuf, downloads_dir: PathBuf, region: String) -> Prov
                                 .iter()
                                 .filter(|t| !served_snapshot.contains(&t.video_id))
                                 .count();
-                            if fresh_count < 7 {
+                            if !from_radio && fresh_count < 7 {
                                 if let Some(drift_id) = served_snapshot.last() {
                                     if let Ok(nodes) = yt.music().get_related(drift_id).await {
                                         pool.extend(smart_from_related(&track, &nodes));
@@ -2523,7 +2932,7 @@ pub fn spawn(cache_dir: PathBuf, downloads_dir: PathBuf, region: String) -> Prov
                                 }
                             }
                             let mut own: Vec<TrackItem> = Vec::new();
-                            if pool.len() < 20 && !track.artist.trim().is_empty() {
+                            if !from_radio && pool.len() < 20 && !track.artist.trim().is_empty() {
                                 if let Ok(r) = yt
                                     .search_music(&track.artist, Some(MusicSearchFilter::Songs))
                                     .await
@@ -2534,8 +2943,11 @@ pub fn spawn(cache_dir: PathBuf, downloads_dir: PathBuf, region: String) -> Prov
                             let tracks = if radio_ok {
                                 let mut guard = served.lock().unwrap_or_else(|p| p.into_inner());
                                 let list = guard.entry(track.video_id.clone()).or_default();
-                                let out =
-                                    merge_smart_queue(&track, pool, &own, &taste, list, round);
+                                let out = if from_radio {
+                                    radio_order(&track, pool, list)
+                                } else {
+                                    merge_smart_queue(&track, pool, &own, &taste, list, round)
+                                };
                                 logging::audio_always(format!(
                                     "smart queue: {} fresh tracks (round {round}, \
                                      {} served so far)",
@@ -2595,6 +3007,7 @@ mod tests {
                 start: 12.5,
                 text: "Hello world".to_string(),
                 words: Vec::new(),
+                ..Default::default()
             },
             LyricLine {
                 start: 63.25,
@@ -2611,6 +3024,7 @@ mod tests {
                 ]
                 .into_iter()
                 .collect::<Vec<_>>(),
+                ..Default::default()
             },
         ]);
         let text = serialize_lyrics(&data);

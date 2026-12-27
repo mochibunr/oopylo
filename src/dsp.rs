@@ -108,6 +108,8 @@ impl EqPreset {
 
     /// Full preset parameter set (None for `Custom`, which keeps user values).
     pub fn values(self) -> Option<PresetValues> {
+        // Bands left to right: 31, 62, 125, 250, 500, 1k, 2k, 4k, 8k, 16k.
+        // Reverb is a 0..=1 mix (user percents / 100).
         Some(match self {
             EqPreset::Flat => PresetValues {
                 bands_db: [0.0; EQ_BANDS],
@@ -116,64 +118,61 @@ impl EqPreset {
                 reverb: 0.0,
             },
             EqPreset::Nightcore => PresetValues {
-                // User-tuned curve (2026-12-21).
-                bands_db: [3.0, 4.0, 3.0, 0.0, -2.0, -2.0, 1.0, 3.0, 4.0, 3.0],
+                bands_db: [1.0, 2.0, 1.0, 0.0, -1.0, 0.0, 1.0, 1.0, 2.0, 2.0],
                 speed: 1.25,
-                bass_db: 2.0,
-                reverb: 0.10,
+                bass_db: 1.5,
+                reverb: 0.0,
             },
             EqPreset::SpedUp => PresetValues {
-                // User-tuned curve (2026-12-21). The requested -4 dB preamp
-                // has no home: the DSP chain has no preamp stage.
-                bands_db: [2.0, 3.0, 2.0, -1.0, -2.0, 1.0, 3.0, 4.0, 4.0, 3.0],
-                speed: 1.25,
-                bass_db: 2.0,
+                bands_db: [1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0, 1.0],
+                speed: 1.15,
+                bass_db: 1.0,
                 reverb: 0.05,
             },
             EqPreset::SlowedReverb => PresetValues {
-                bands_db: [2.0, 1.5, 1.0, 0.0, -0.5, -1.0, -1.5, -2.0, -2.5, -3.0],
+                bands_db: [2.0, 3.0, 1.0, -1.0, -2.0, -1.0, 0.0, -1.0, -2.0, -2.0],
                 speed: 0.85,
                 bass_db: 2.5,
-                reverb: 0.48,
+                reverb: 0.35,
             },
             EqPreset::Reverb => PresetValues {
-                bands_db: [0.0; EQ_BANDS],
+                bands_db: [0.0, 0.0, 0.0, -1.0, -1.0, 0.0, 1.0, 1.0, 2.0, 2.0],
                 speed: 1.0,
                 bass_db: 0.0,
-                reverb: 0.45,
+                reverb: 0.30,
             },
             EqPreset::BassBoost => PresetValues {
-                bands_db: [6.0, 5.0, 3.5, 1.5, 0.0, 0.0, 0.0, 0.5, 1.0, 1.0],
+                bands_db: [4.0, 5.0, 3.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
                 speed: 1.0,
-                bass_db: 4.0,
+                bass_db: 4.5,
                 reverb: 0.0,
             },
             EqPreset::Vocal => PresetValues {
-                bands_db: [-2.0, -1.5, -0.5, 1.0, 3.0, 4.0, 3.5, 2.0, 0.5, -0.5],
+                bands_db: [-2.0, -2.0, -1.0, 1.0, 3.0, 4.0, 3.0, 1.0, 0.0, -1.0],
                 speed: 1.0,
-                bass_db: 0.0,
+                bass_db: -1.0,
                 reverb: 0.0,
             },
             EqPreset::Warm => PresetValues {
-                bands_db: [2.5, 2.0, 1.5, 0.5, 0.0, -0.5, -1.0, -1.5, -2.0, -2.5],
+                bands_db: [1.0, 2.0, 2.0, 2.0, 1.0, 0.0, -1.0, -2.0, -3.0, -3.0],
                 speed: 1.0,
                 bass_db: 1.5,
                 reverb: 0.0,
             },
             EqPreset::LateNight => PresetValues {
-                bands_db: [3.0, 2.0, 0.5, -1.0, -1.5, -0.5, 0.5, 1.0, 0.5, -0.5],
+                bands_db: [-4.0, -3.0, -1.0, 1.0, 2.0, 2.0, 1.0, 0.0, -2.0, -3.0],
                 speed: 1.0,
-                bass_db: 1.0,
-                reverb: 0.08,
+                bass_db: -2.0,
+                reverb: 0.0,
             },
             EqPreset::Electronic => PresetValues {
-                bands_db: [4.5, 4.0, 1.5, -0.5, -1.5, 0.5, 1.5, 3.0, 4.0, 3.5],
+                bands_db: [4.0, 4.0, 2.0, 0.0, -2.0, -1.0, 1.0, 2.0, 3.0, 4.0],
                 speed: 1.0,
                 bass_db: 3.0,
                 reverb: 0.0,
             },
             EqPreset::Acoustic => PresetValues {
-                bands_db: [2.0, 1.5, 1.0, 0.0, 1.0, 1.5, 2.0, 2.5, 2.0, 1.0],
+                bands_db: [1.0, 1.0, 1.0, 2.0, 1.0, 1.0, 2.0, 2.0, 3.0, 2.0],
                 speed: 1.0,
                 bass_db: 0.0,
                 reverb: 0.10,

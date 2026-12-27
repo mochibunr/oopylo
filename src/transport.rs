@@ -253,11 +253,13 @@ impl Recovery {
 
 /// Buffering hysteresis, in bytes of buffered-ahead data. The fetcher's
 /// minimum target equals RESUME_AHEAD, so a resume is always reachable.
-/// RESUME_AHEAD is deliberately generous (~17 s at 48 kbps MP4 audio,
-/// ~7 s at 128 kbps): the user accepts a slower first load but not
+/// RESUME_AHEAD is deliberately generous (~22 s at 48 kbps MP4 audio,
+/// ~9 s at 128 kbps): the user accepts a slower first load but not
 /// repeated mid-song stalls, so each resume starts with a real cushion.
-pub const LOW_AHEAD: u64 = 128 * 1024;
-pub const RESUME_AHEAD: u64 = 768 * 1024;
+/// LOW_AHEAD stays tight so we only pause when the buffer is genuinely
+/// about to underrun (avoids flicker on brief network jitter).
+pub const LOW_AHEAD: u64 = 96 * 1024;
+pub const RESUME_AHEAD: u64 = 1024 * 1024;
 
 /// Pause into Buffering when the buffer runs this low.
 pub fn should_buffer(ahead: u64) -> bool {

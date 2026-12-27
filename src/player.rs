@@ -1,7 +1,8 @@
-//! Floating player bar: one row inside a centered, at-most-860pt card.
+//! Floating player bar: a full-window, two-row card that stays horizontal
+//! with the sidebar open, compact, or hidden.
 //!
-//! [44pt art + title/artist·times] · dead-center transport overlay ·
-//! right actions, with the seek scrub hugging the card's top edge.
+//! [80pt art + title/artist] · large centered transport · right actions,
+//! with a times-flanked seek row beneath.
 //! Width modes (Full ≥720pt, Compact ≥500, Mini below) come from
 //! `player_ui::bar_mode`; the transport group is overlaid at the card's
 //! exact center so Play can never drift with the wing widths. A failed
@@ -131,15 +132,15 @@ impl OopyloApp {
                 ui.opacity = fade.clamp(0.0, 1.0);
                 ui.spacing = 0.0;
                 ui.horizontal(|ui| {
-                    // Left: 44pt artwork + title stack (artwork only in
+                    // Left: 80pt artwork + title stack (artwork only in
                     // Mini mode).
                     // Track chip: a rounded surface holding artwork and
                     // title/artist, like the reference bar's left card. The
                     // whole chip is the way into Now Playing.
-                    let chip = ui.allocate_response(vec2(left_w, 44.0), Sense::Click);
+                    let chip = ui.allocate_response(vec2(left_w, 84.0), Sense::Click);
                     let cr = chip.rect;
                     title_rect_cap = Some(cr);
-                    let art_side = 36.0;
+                    let art_side = 76.0;
                     let art_rect = rect(
                         cr.min.x + 4.0,
                         cr.center().y - art_side / 2.0,
@@ -148,8 +149,8 @@ impl OopyloApp {
                     );
                     let text_x = art_rect.max.x + 8.0;
                     let text_w = (cr.max.x - text_x - 8.0).max(20.0);
-                    let st = TextStyle::new(theme::TYPE_13).weight(Weight::Semibold);
-                    let st2 = TextStyle::new(theme::TYPE_11);
+                    let st = TextStyle::new(theme::TYPE_17).weight(Weight::Semibold);
+                    let st2 = TextStyle::new(theme::TYPE_13);
                     let title_text = if show_title {
                         fit_text(ui, &cur_title, &st, text_w)
                     } else {
@@ -179,7 +180,7 @@ impl OopyloApp {
                             ),
                             None => {
                                 p.fill(art_rect, Corner::Radius(8.0), pal.surface_raised);
-                                p.icon(art_rect.center(), 18.0, Icon::Music, pal.text_tertiary);
+                                p.icon(art_rect.center(), 22.0, Icon::Music, pal.text_tertiary);
                             }
                         }
                         if show_title {
@@ -206,7 +207,7 @@ impl OopyloApp {
                     // transport itself is overlaid dead-center below, so
                     // unequal wings cannot drift Play off-center.
                     let spacer_w = (inner_w - left_w - right_w).max(0.0);
-                    ui.allocate_response(vec2(spacer_w, 44.0), Sense::Hover);
+                    ui.allocate_response(vec2(spacer_w, 84.0), Sense::Hover);
                     // Right: contextual actions, trimmed by mode.
                     ui.horizontal_right(|ui| {
                         ui.spacing = 2.0;
@@ -225,7 +226,7 @@ impl OopyloApp {
                                 "Lyrics",
                                 |p, c, hov, held| {
                                     let a = self.folder == F_LYRICS;
-                                    p.icon(c, 16.0, Icon::Music, tint(a, hov, held, &pal));
+                                    p.icon(c, 21.0, Icon::Lyrics, tint(a, hov, held, &pal));
                                 },
                             );
                             if lyr.clicked() {
@@ -237,65 +238,16 @@ impl OopyloApp {
                                 "Queue",
                                 |p, c, hov, held| {
                                     let a = self.folder == F_QUEUE;
-                                    p.icon(c, 16.0, Icon::Layers, tint(a, hov, held, &pal));
+                                    p.icon(c, 21.0, Icon::Queue, tint(a, hov, held, &pal));
                                 },
                             );
                             if q.clicked() {
                                 act_queue = true;
                             }
-                            let np = plain_icon_button(
-                                ui,
-                                vec2(28.0, 28.0),
-                                "Now Playing",
-                                |p, c, hov, held| {
-                                    let a = self.folder == F_NOWPLAYING;
-                                    p.icon(c, 16.0, Icon::Photo, tint(a, hov, held, &pal));
-                                },
-                            );
-                            if np.clicked() {
-                                act_nowplaying = true;
-                            }
                         }
-                        if controls.studio {
-                            // 1-click Audio Studio button (EQ bars glyph).
-                            let studio_on = self.settings.audio.eq_enabled;
-                            let eq_tip = if studio_on {
-                                format!(
-                                    "Audio Studio: {} ({:.2}×)",
-                                    self.settings.audio.eq_preset.label(),
-                                    self.settings.audio.speed
-                                )
-                            } else {
-                                "Audio Studio (EQ, Nightcore, Reverb)".to_string()
-                            };
-                            let eq_btn = plain_icon_button(
-                                ui,
-                                vec2(28.0, 28.0),
-                                &eq_tip,
-                                |p, c, hov, held| {
-                                    let col = tint(studio_on, hov, held, &pal);
-                                    p.fill(
-                                        rect(c.x - 6.0, c.y - 2.0, 2.5, 9.0),
-                                        Corner::Circular(1.2),
-                                        col,
-                                    );
-                                    p.fill(
-                                        rect(c.x - 1.25, c.y - 6.5, 2.5, 13.5),
-                                        Corner::Circular(1.2),
-                                        col,
-                                    );
-                                    p.fill(
-                                        rect(c.x + 3.5, c.y - 4.0, 2.5, 11.0),
-                                        Corner::Circular(1.2),
-                                        col,
-                                    );
-                                },
-                            );
-                            if eq_btn.clicked() {
-                                act_studio = true;
-                            }
-                            // Volume: click opens a popover with the slider
-                            // and a mute toggle.
+                        if controls.volume {
+                            // The speaker button opens the precise volume
+                            // slider and mute toggle in its popup.
                             let vol = plain_icon_button(
                                 ui,
                                 vec2(28.0, 28.0),
@@ -305,7 +257,7 @@ impl OopyloApp {
                                     "Mute"
                                 },
                                 |p, c, hov, held| {
-                                    p.icon(c, 16.0, Icon::Volume, tint(false, hov, held, &pal));
+                                    p.icon(c, 21.0, Icon::Volume, tint(false, hov, held, &pal));
                                 },
                             );
                             let vol_popup_id = vol.id.with("vol");
@@ -317,7 +269,7 @@ impl OopyloApp {
                                 }
                             }
                             popup(ui.ctx, vol_popup_id, vol.rect, 190.0, |ui| {
-                                ui.label("Volume");
+                                ui.label(&format!("Volume {:.0}%", self.library.volume * 100.0));
                                 ui.space(theme::SPACE_4);
                                 let vol_resp = ui.add(
                                     Slider::new(&mut self.library.volume, 0.0..=1.0).width(150.0),
@@ -364,7 +316,7 @@ impl OopyloApp {
                         // Ellipsis: sleep timer.
                         let ell =
                             plain_icon_button(ui, vec2(28.0, 28.0), "More", |p, c, hov, held| {
-                                p.icon(c, 16.0, Icon::Ellipsis, tint(false, hov, held, &pal));
+                                p.icon(c, 21.0, Icon::Ellipsis, tint(false, hov, held, &pal));
                             });
                         let sleep_popup_id = ell.id.with("sleep");
                         if ell.clicked() {
@@ -390,9 +342,11 @@ impl OopyloApp {
                                         },
                                         Some(Icon::Heart),
                                     ),
-                                    OverflowItem::Lyrics => ("Lyrics", Some(Icon::Music)),
-                                    OverflowItem::Queue => ("Queue", Some(Icon::Layers)),
-                                    OverflowItem::NowPlaying => ("Now Playing", Some(Icon::Photo)),
+                                    OverflowItem::Lyrics => ("Lyrics", Some(Icon::Lyrics)),
+                                    OverflowItem::Queue => ("Queue", Some(Icon::Queue)),
+                                    OverflowItem::NowPlaying => {
+                                        ("Now Playing", Some(Icon::NowPlaying))
+                                    }
                                     OverflowItem::Shuffle => (
                                         if view.shuffle {
                                             "Shuffle: on"
@@ -433,7 +387,10 @@ impl OopyloApp {
                             // The Mini bar has no volume button: keep the
                             // slider reachable from this menu.
                             if mode == BarMode::Mini {
-                                ui.secondary("Volume");
+                                ui.secondary(&format!(
+                                    "Volume {:.0}%",
+                                    self.library.volume * 100.0
+                                ));
                                 let vr = ui.add(
                                     Slider::new(&mut self.library.volume, 0.0..=1.0).width(170.0),
                                 );
@@ -480,14 +437,13 @@ impl OopyloApp {
                         }
                     });
                 });
-                // Transport overlay: dead-center in the card (the 44pt
-                // content row centers at min.y + 8 + 22).
+                // Transport overlay: dead-center in the upper row.
                 let tw = bar_transport_w(full_transport);
                 let t_rect = rect(
                     player_rect.center().x - tw / 2.0,
-                    player_rect.min.y + 8.0 + (44.0 - 40.0) / 2.0,
+                    player_rect.min.y + 8.0 + (84.0 - 60.0) / 2.0,
                     tw,
-                    40.0,
+                    60.0,
                 );
                 transport_actions = ui.in_rect("transport-center", t_rect, |ui| {
                     crate::player_ui::transport_row(
@@ -496,10 +452,10 @@ impl OopyloApp {
                         &motion,
                         &view,
                         &TransportRowOpts {
-                            btn: 30.0,
-                            play: 40.0,
-                            play_circle: 40.0,
-                            glyph: 17.0,
+                            btn: 36.0,
+                            play: 60.0,
+                            play_circle: 60.0,
+                            glyph: 23.0,
                             spacing: 4.0,
                             shuffle_repeat: full_transport,
                             seed: "play-morph",
@@ -510,13 +466,14 @@ impl OopyloApp {
                 // reference bar's bottom line. The thumb is the style's
                 // (M3 pill by default); the hover preview floats above.
                 ui.space(4.0);
-                ui.horizontal(|ui| {
+                ui.horizontal_centered(|ui| {
                     let st = TextStyle::new(theme::TYPE_11);
                     let el_text = format_time(self.seek_secs as u32);
                     let tot_text = format_time(cur_dur_f32 as u32);
                     let el_l = ui.layout_text(&el_text, &st);
                     let tot_l = ui.layout_text(&tot_text, &st);
-                    let seek_w = (inner_w - el_l.size.x - tot_l.size.x - 24.0).max(60.0);
+                    let row_w = (inner_w * 0.48).min(680.0);
+                    let seek_w = (row_w - el_l.size.x - tot_l.size.x - 24.0).max(60.0);
                     ui.caption(&el_text);
                     ui.space(8.0);
                     let sctx = self.seek_ctx(pal.calm);

@@ -13,6 +13,7 @@ mod layout;
 mod library;
 mod logging;
 mod lyrics;
+mod lyrics_fx;
 mod media;
 mod now_playing;
 mod palette;
@@ -36,6 +37,7 @@ mod track;
 mod transport;
 mod ui_kit;
 mod views;
+mod ytm;
 
 #[cfg(test)]
 mod test_http;
@@ -246,7 +248,8 @@ struct OopyloApp {
     healthy_from: Option<Duration>,
     /// Stall watchdog: (ctx.time, audio position) of the last progress
     /// while Reconnecting/Buffering. Cleared whenever playback is healthy.
-    stall_check: Option<(f64, Duration)>,
+    stall_check: Option<(f64, Duration, u64)>,
+    radio_retries: u8,
     /// Set when a Repeat reload was issued: if the source ends again with no
     /// audible progress, stop instead of reloading forever.
     repeat_guard_id: Option<String>,
@@ -269,6 +272,12 @@ struct OopyloApp {
     failed_track: Option<TrackItem>,
     end_handled_id: Option<String>,
     lyrics_following: bool,
+    /// Scroll spring velocity of the lyrics page, points per second.
+    lyrics_velocity: f32,
+    /// Queue page: list every earlier song, not only the last few.
+    queue_show_history: bool,
+    /// Cover colours per track, for the moving lyrics background.
+    art_colors: HashMap<String, [(f32, f32, f32); 4]>,
     lyrics_jump_center: bool,
     search_failed_query: Option<String>,
     /// Rc so each lyrics frame can borrow the data instead of deep-cloning
@@ -350,8 +359,7 @@ struct OopyloApp {
     vol_dragging: bool,
     media: MediaIntegration,
     sidebar_open: bool,
-    /// Sidebar is settled in the compact rail: vertical player lives in it
-    /// (set every frame in draw from the sidebar target).
+    /// Sidebar is settled in the compact rail (also used for narrow Search).
     compact_player: bool,
     prev_volume: f32,
     undo: Option<UndoState>,
@@ -548,6 +556,7 @@ impl OopyloApp {
             skip_reset_at: None,
             healthy_from: None,
             stall_check: None,
+            radio_retries: 0,
             repeat_guard_id: None,
             audio,
             provider: provider::spawn(cache_dir(), dl_dir.clone(), region),
@@ -566,6 +575,9 @@ impl OopyloApp {
             failed_track: None,
             end_handled_id: None,
             lyrics_following: true,
+            lyrics_velocity: 0.0,
+            queue_show_history: false,
+            art_colors: HashMap::new(),
             lyrics_jump_center: false,
             search_failed_query: None,
             lyrics_data: None,
@@ -1131,6 +1143,14 @@ impl OopyloApp {
 
     /// Best available artwork for a track: the hero image for the current
     /// one, else the 96px row art. Used by the big views only.
+    pub(crate) fn current_art_colors(&self) -> [(f32, f32, f32); 4] {
+        self.current_track
+            .as_ref()
+            .and_then(|t| self.art_colors.get(&t.video_id))
+            .copied()
+            .unwrap_or(lyrics_fx::DEFAULT_ART)
+    }
+
     pub(crate) fn hero_or_art(&self, video_id: &str) -> Option<ImageId> {
         if let Some((id, img)) = &self.hero_art {
             if id == video_id {
@@ -1483,15 +1503,15 @@ impl App for OopyloApp {
         // scale 1.25 -> screen 1100x720; maximized -> 1536x792.8).
         // All rectangle math lives in `layout::compute_layout` (pure,
         // unit-tested); this block only drives the springs that feed it.
-        // The player spans the content column: two rows (track chip +
-        // transport + actions, then times + seek), 86pt tall, floating
+        // The player spans the window: two rows (track chip +
+        // transport + actions, then times + seek), 140pt tall, floating
         // 12pt above the bottom. It grows by 28pt while Retry shows so
         // the failure row never clips (DEC-0016 recovery path). No
         // toolbar: page titles are content headers; only the player
         // floats at the bottom.
         let player_h = ctx.animate(
             Id::new("player-h"),
-            if self.show_retry() { 114.0 } else { 86.0 },
+            if self.show_retry() { 168.0 } else { 140.0 },
             Tuning::SMOOTH,
         );
         // Immersive lyrics (F on the Lyrics page): sidebar and player slide
@@ -1566,7 +1586,6 @@ impl App for OopyloApp {
             sidebar_w,
             sidebar_target,
             rail_w,
-            rail_player_h: crate::sidebar::RAIL_PLAYER_H,
             player_h,
             player_t,
         });
@@ -1621,7 +1640,10 @@ impl App for OopyloApp {
         // Lyrics atmosphere: blurred artwork fills the WHOLE window
         // (drawn before every panel, so no hard-edged rectangle and no
         // gaps beside it; panels paint over it).
-        if self.folder == F_LYRICS && self.settings.appearance.show_art_backdrop {
+        if self.folder == F_LYRICS
+            && self.settings.lyrics.background == settings::LyricsBackground::Artwork
+            && self.settings.appearance.show_art_backdrop
+        {
             if let Some(cur) = &self.current_track {
                 if let Some(id) = self.hero_or_art(&cur.video_id) {
                     // Background order: below the Content page layer
@@ -1652,7 +1674,11 @@ impl App for OopyloApp {
                     if blur > 0.5 {
                         p.blur(bleed, Corner::Radius(0.0), blur);
                     }
-                    p.fill(bleed, Corner::Radius(0.0), Color::BLACK.alpha(0.62));
+                    p.fill(
+                        bleed,
+                        Corner::Radius(0.0),
+                        Color::BLACK.alpha(self.settings.lyrics.bg_dim),
+                    );
                     // Top/bottom scrims across the WHOLE window (they used
                     // to be painted inside the page rect, which left a
                     // brighter 22px margin at the sides - the seam).
@@ -1710,6 +1736,34 @@ impl App for OopyloApp {
                         dark,
                         vec2(0.0, 1.0),
                     );
+                }
+            }
+        }
+
+        if self.folder == F_LYRICS {
+            use settings::LyricsBackground as Bg;
+            let kind = self.settings.lyrics.background;
+            if matches!(kind, Bg::Gradient | Bg::Black) {
+                let layer = ctx.layer(Id::new("lyrics-ambient"), Order::Background);
+                let time = ctx.time;
+                let colors = self.current_art_colors();
+                let mut ctx_repaint = false;
+                let mut p = ctx.painter(layer, Rect::EVERYTHING);
+                if kind == Bg::Gradient {
+                    // Keep drifting while paused too.
+                    ctx_repaint = true;
+                    lyrics_fx::draw_ambient(
+                        &mut p,
+                        screen,
+                        &colors,
+                        time,
+                        self.settings.lyrics.bg_dim,
+                    );
+                } else {
+                    p.fill(screen, Corner::Radius(0.0), Color::BLACK);
+                }
+                if ctx_repaint {
+                    ctx.request_repaint_after(Duration::from_millis(33));
                 }
             }
         }
@@ -1851,16 +1905,27 @@ impl App for OopyloApp {
                     .queue_pos
                     .map(|p| self.library.queue.len().saturating_sub(p + 1))
                     .unwrap_or(self.library.queue.len());
-                // Refill early and big: the related batch can supply a full
-                // 20-song tail, so the queue does not run dry mid-song.
-                if remaining <= 5
-                    && self.smart_queue_for_id.as_deref() != Some(cur.video_id.as_str())
-                {
+                // Refill early and big: the related / RDAMVM radio batch can
+                // supply a full ~20-song tail. Trigger at ≤7 remaining so
+                // the network round-trip never lands after the queue has
+                // already emptied (previous threshold of 5 still left a
+                // gap on slow links). Also re-request when the previous
+                // seed's batch has been fully consumed even if remaining
+                // is still above the floor (fresh radio, not a stale tail).
+                let already_requested =
+                    self.smart_queue_for_id.as_deref() == Some(cur.video_id.as_str());
+                // Repeat modes loop what is queued; autoplay would prevent that.
+                let looping = self.library.repeat || self.library.repeat_all;
+                let need_refill = remaining <= 7 && !already_requested && !looping;
+                if need_refill {
                     self.smart_queue_for_id = Some(cur.video_id.clone());
                     let round = self.smart_queue_round;
                     self.smart_queue_round = self.smart_queue_round.wrapping_add(1);
                     let taste = self.taste_artists();
-                    let _ = self.provider.cmd.send(Command::Related(cur, round, taste));
+                    let _ = self
+                        .provider
+                        .cmd
+                        .send(Command::Related(cur, round, taste, true));
                 }
             }
         }
@@ -2075,7 +2140,10 @@ impl App for OopyloApp {
                     self.home_related.push((seed.clone(), Vec::new()));
                     // Round 0: Home batches are requested once per seed.
                     let taste = self.taste_artists();
-                    let _ = self.provider.cmd.send(Command::Related(seed, 0, taste));
+                    let _ = self
+                        .provider
+                        .cmd
+                        .send(Command::Related(seed, 0, taste, false));
                 }
             }
 
@@ -2180,6 +2248,54 @@ impl App for OopyloApp {
                             .insets(0.0, bottom)
                             .fade(24.0, 24.0)
                             .show(ui, |ui| {
+                                // Songs before the current one stay listed, so
+                                // jumping ahead never hides them.
+                                let played = self.queue_pos.unwrap_or(0).min(self.library.queue.len());
+                                if played > 0 {
+                                    ui.caption("EARLIER IN QUEUE");
+                                    ui.space(2.0);
+                                    if played > 3 {
+                                        let label = if self.queue_show_history {
+                                            "Show fewer".to_string()
+                                        } else {
+                                            format!("Show all {played}")
+                                        };
+                                        if ui.add(Button::new(&label).small()).clicked() {
+                                            self.queue_show_history = !self.queue_show_history;
+                                        }
+                                    }
+                                    let from = if self.queue_show_history {
+                                        0
+                                    } else {
+                                        played.saturating_sub(3)
+                                    };
+                                    for qi in from..played {
+                                        let t = &self.library.queue[qi];
+                                        let art = self.artwork.get(&t.video_id).copied();
+                                        let key =
+                                            crate::views::row_key(RowKind::Queue, qi, &t.video_id);
+                                        ui.opacity = 0.6;
+                                        let a = crate::rows::track_row(
+                                            ui,
+                                            t,
+                                            art,
+                                            None,
+                                            false,
+                                            fav_ids.contains(&t.video_id),
+                                            download_ids.contains(&t.video_id),
+                                            RowKind::Queue,
+                                            playlist_names,
+                                            &mut self.hover_key,
+                                            key,
+                                            false,
+                                        );
+                                        ui.opacity = 1.0;
+                                        if let Some(a) = a {
+                                            outcome = Some(ViewOutcome::Row(qi, a));
+                                        }
+                                    }
+                                    ui.space(10.0);
+                                }
                                 if let Some(cur) = &cur_clone {
                                     ui.caption("NOW PLAYING");
                                     ui.space(2.0);
@@ -3037,8 +3153,8 @@ impl App for OopyloApp {
         }
         if album_play_first {
             if let Some(page) = self.album_page.as_ref() {
-                if let Some(t) = page.tracks.first() {
-                    self.play_found_track(t.clone());
+                if !page.tracks.is_empty() {
+                    self.play_track_list(page.tracks.clone(), 0, false);
                 }
             }
         }
@@ -3134,7 +3250,7 @@ impl App for OopyloApp {
             );
         }
 
-        if capsule_t > 0.01 && morph_e < 0.92 {
+        if capsule_t > 0.01 {
             self.draw_player_bar(ctx, player_rect, bar_fade);
         }
 
@@ -3223,7 +3339,7 @@ impl App for OopyloApp {
             ctx.request_repaint_after(Duration::from_millis(120));
         } else if self.transport.state.is_playing() {
             // Faster repaint while lyrics are visible (word highlighting).
-            let interval = if self.folder == F_LYRICS { 33 } else { 120 };
+            let interval = if self.folder == F_LYRICS { 16 } else { 120 };
             ctx.request_repaint_after(Duration::from_millis(interval));
         } else if self.transport.state.is_stalled() {
             // Buffering/reconnecting: keep the indicator live.

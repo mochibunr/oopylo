@@ -91,12 +91,74 @@ pub struct LyricWord {
     pub text: String,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct LyricLine {
     pub start: f64,
     pub text: String,
     #[serde(default)]
     pub words: Vec<LyricWord>,
+    /// Romanization shipped with the lyrics or fetched for them.
+    #[serde(default)]
+    pub roman: Option<String>,
+    /// Sung by the second voice of a duet.
+    #[serde(default)]
+    pub duet: bool,
+    /// Background vocals under this line.
+    #[serde(default)]
+    pub background: String,
+}
+
+/// Scripts written without spaces between words.
+fn unspaced(c: char) -> bool {
+    matches!(c, '\u{3040}'..='\u{30ff}' | '\u{3400}'..='\u{9fff}' | '\u{f900}'..='\u{faff}')
+}
+
+impl LyricLine {
+    /// For each non-blank word: does it continue the previous one (a
+    /// syllable), so no space belongs between them?
+    pub fn glue(&self) -> Vec<bool> {
+        let words: Vec<&str> = self
+            .words
+            .iter()
+            .map(|w| w.text.as_str())
+            .filter(|t| !t.trim().is_empty())
+            .collect();
+        // Some sources strip every space; then only unspaced scripts join.
+        let spaced = self.words.iter().any(|w| {
+            w.text.starts_with(char::is_whitespace) || w.text.ends_with(char::is_whitespace)
+        });
+        (0..words.len())
+            .map(|i| {
+                if i == 0 {
+                    return false;
+                }
+                let (prev, cur) = (words[i - 1], words[i]);
+                if spaced {
+                    !prev.ends_with(char::is_whitespace) && !cur.starts_with(char::is_whitespace)
+                } else {
+                    prev.chars().last().is_some_and(unspaced)
+                        && cur.chars().next().is_some_and(unspaced)
+                }
+            })
+            .collect()
+    }
+
+    /// True when some word is timed in more than one piece.
+    pub fn has_syllables(&self) -> bool {
+        let words: Vec<&str> = self
+            .words
+            .iter()
+            .map(|w| w.text.as_str())
+            .filter(|t| !t.trim().is_empty())
+            .collect();
+        self.glue().iter().enumerate().any(|(i, &g)| {
+            g && words[i - 1]
+                .chars()
+                .last()
+                .is_some_and(char::is_alphanumeric)
+                && words[i].chars().next().is_some_and(char::is_alphanumeric)
+        })
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

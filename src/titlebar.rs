@@ -46,7 +46,7 @@ impl crate::OopyloApp {
             return;
         }
         let pal = self.palette();
-        let on_dark = self.folder == crate::F_LYRICS && self.settings.appearance.show_art_backdrop;
+        let on_dark = self.folder == crate::F_LYRICS && self.lyrics_on_dark();
         let text_col = if on_dark {
             Color::WHITE.alpha(0.72)
         } else {

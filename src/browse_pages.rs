@@ -38,7 +38,7 @@ impl OopyloApp {
         ui.horizontal(|ui| {
             views::draw_sidebar_toggle(ui, self.sidebar_open, sidebar_toggle, false);
             ui.heading(if page_title.is_empty() {
-                "Album"
+                crate::ytm::hero_label(crate::ytm::TargetKind::Album)
             } else {
                 &page_title
             });
@@ -140,7 +140,7 @@ impl OopyloApp {
         ui.horizontal(|ui| {
             views::draw_sidebar_toggle(ui, self.sidebar_open, sidebar_toggle, false);
             ui.heading(if page_name.is_empty() {
-                "Artist"
+                crate::ytm::hero_label(crate::ytm::TargetKind::Artist)
             } else {
                 &page_name
             });

@@ -114,12 +114,38 @@ impl OopyloApp {
             Some("Changes apply immediately".to_string()),
         );
 
+        // Lyrics tab: a preview stays on the right while the options scroll.
+        let page = ui.max_rect;
+        let side = if self.settings_tab == 2 && page.width() > 760.0 {
+            320.0
+        } else {
+            0.0
+        };
+        if side > 0.0 {
+            let panel = rect(
+                page.max.x - side,
+                page.min.y + 96.0,
+                side - 20.0,
+                page.height() - 96.0 - bottom,
+            );
+            let colors = self.current_art_colors();
+            ui.in_rect("lyrics-preview", panel, |ui| {
+                ui.secondary("Preview");
+                crate::lyrics_fx::draw_preview(
+                    ui,
+                    &self.settings.lyrics,
+                    &colors,
+                    vec2(panel.width(), panel.height() - 32.0),
+                    pal.accent,
+                );
+            });
+        }
         ScrollArea::new()
             .id("settings-scroll")
             .insets(0.0, bottom)
             .fade(24.0, 24.0)
             .show(ui, |ui| {
-                ui.vertical(ui.available_width().min(640.0), |ui| {
+                ui.vertical((ui.available_width() - side).min(640.0), |ui| {
                     // ---- Category tabs (Left/Right arrows switch them) ----
                     let per_row = if ui.available_width() < 460.0 {
                         3
@@ -884,6 +910,147 @@ impl OopyloApp {
             "Display",
             Some("Applies to the Lyrics page"),
             |ui| {
+                ui.label("Presets");
+                let chosen = self.settings.lyrics.preset();
+                for (row, names) in crate::settings::LYRICS_PRESETS.chunks(2).enumerate() {
+                    ui.horizontal(|ui| {
+                        for (col, name) in names.iter().enumerate() {
+                            let i = row * 2 + col;
+                            if ui_kit::pill_chip(ui, pal, name, chosen == Some(i)).clicked() {
+                                self.settings.lyrics.apply_preset(i);
+                                *dirty = true;
+                            }
+                            ui.space(theme::SPACE_4);
+                        }
+                    });
+                    ui.space(theme::SPACE_4);
+                }
+                // Narrow windows have no side panel.
+                if ui.available_width() < 440.0 {
+                    let colors = self.current_art_colors();
+                    crate::lyrics_fx::draw_preview(
+                        ui,
+                        &self.settings.lyrics,
+                        &colors,
+                        vec2(ui.available_width(), 420.0),
+                        pal.accent,
+                    );
+                }
+                let look = &mut self.settings.lyrics;
+                let mut changed = false;
+                changed |= slider_row(
+                    ui,
+                    "Blur: sung lines",
+                    &mut look.blur_past,
+                    0.0..=14.0,
+                    Some(0.5),
+                    " pt",
+                );
+                changed |= slider_row(
+                    ui,
+                    "Blur: upcoming",
+                    &mut look.blur_next,
+                    0.0..=14.0,
+                    Some(0.5),
+                    " pt",
+                );
+                changed |= slider_row(ui, "Background dim", &mut look.bg_dim, 0.0..=0.9, None, "");
+                changed |= slider_row(
+                    ui,
+                    "Unsung opacity",
+                    &mut look.unsung_alpha,
+                    0.15..=0.8,
+                    None,
+                    "",
+                );
+                let mut bg = look.background as usize;
+                if segmented_row(
+                    ui,
+                    "Background",
+                    &mut bg,
+                    &["Artwork", "Gradient", "Black", "Theme"],
+                ) {
+                    use crate::settings::LyricsBackground as Bg;
+                    look.background = [Bg::Artwork, Bg::Gradient, Bg::Black, Bg::Theme][bg.min(3)];
+                    changed = true;
+                }
+                let mut wt = look.weight as usize;
+                if segmented_row(
+                    ui,
+                    "Inactive weight",
+                    &mut wt,
+                    &["Regular", "Medium", "Bold"],
+                ) {
+                    use crate::settings::LyricsWeight as W;
+                    look.weight = [W::Regular, W::Medium, W::Bold][wt.min(2)];
+                    changed = true;
+                }
+                changed |= toggle_row(
+                    ui,
+                    pal,
+                    "Same size for every line",
+                    None,
+                    &mut look.uniform_size,
+                );
+                changed |= toggle_row(ui, pal, "Word lift", None, &mut look.word_lift);
+                changed |= toggle_row(ui, pal, "Glow on held notes", None, &mut look.glow);
+                changed |= toggle_row(ui, pal, "Duet on both sides", None, &mut look.duet_sides);
+                changed |= toggle_row(
+                    ui,
+                    pal,
+                    "Background vocals",
+                    None,
+                    &mut look.background_vocals,
+                );
+                changed |= toggle_row(
+                    ui,
+                    pal,
+                    "Romanization",
+                    Some("Under non-Latin lines"),
+                    &mut look.show_roman,
+                );
+                if toggle_row(
+                    ui,
+                    pal,
+                    "Online romanization",
+                    Some("For Chinese and kanji: sends lyric lines to Google Translate"),
+                    &mut look.online_roman,
+                ) {
+                    changed = true;
+                    self.lyrics_for_id = None;
+                }
+                if changed {
+                    *dirty = true;
+                }
+                let mut upper = (self.settings.lyrics.position
+                    == crate::settings::LyricsPosition::Upper)
+                    as usize;
+                if segmented_row(ui, "Active line position", &mut upper, &["Center", "Upper"]) {
+                    self.settings.lyrics.position = if upper == 1 {
+                        crate::settings::LyricsPosition::Upper
+                    } else {
+                        crate::settings::LyricsPosition::Center
+                    };
+                    *dirty = true;
+                }
+                if toggle_row(
+                    ui,
+                    pal,
+                    "Dim sung lines",
+                    Some("Lines already sung fade more than upcoming ones"),
+                    &mut self.settings.lyrics.dim_past,
+                ) {
+                    *dirty = true;
+                }
+                if toggle_row(
+                    ui,
+                    pal,
+                    "Accent colour words",
+                    Some("Paint sung words in your accent colour"),
+                    &mut self.settings.lyrics.accent_words,
+                ) {
+                    *dirty = true;
+                }
                 let mut size_pct = self.settings.lyrics.size.0 as f32;
                 if slider_row(ui, "Font size", &mut size_pct, 1.0..=100.0, Some(1.0), "%") {
                     self.settings.lyrics.size =
@@ -915,6 +1082,46 @@ impl OopyloApp {
                     Some("On: word wipe when the lyrics have word timings"),
                     &mut self.settings.lyrics.word_by_word,
                 ) {
+                    *dirty = true;
+                }
+                let mut hl_idx = match self.settings.lyrics.highlight {
+                    crate::settings::LyricsHighlight::Wipe => 0,
+                    crate::settings::LyricsHighlight::SoftGlow => 1,
+                    crate::settings::LyricsHighlight::Underline => 2,
+                };
+                if segmented_row(
+                    ui,
+                    "Active highlight",
+                    &mut hl_idx,
+                    &["Wipe", "Soft glow", "Underline"],
+                ) {
+                    self.settings.lyrics.highlight = match hl_idx {
+                        0 => crate::settings::LyricsHighlight::Wipe,
+                        1 => crate::settings::LyricsHighlight::SoftGlow,
+                        _ => crate::settings::LyricsHighlight::Underline,
+                    };
+                    *dirty = true;
+                }
+                let mut boost = self.settings.lyrics.active_boost;
+                if slider_row(
+                    ui,
+                    "Active line scale",
+                    &mut boost,
+                    1.0..=1.6,
+                    Some(0.05),
+                    "×",
+                ) {
+                    self.settings.lyrics.active_boost = boost;
+                    *dirty = true;
+                }
+                let mut ina = self.settings.lyrics.inactive_alpha;
+                if slider_row(ui, "Inactive opacity", &mut ina, 0.15..=0.7, Some(0.05), "") {
+                    self.settings.lyrics.inactive_alpha = ina;
+                    *dirty = true;
+                }
+                let mut gap = self.settings.lyrics.line_gap;
+                if slider_row(ui, "Line spacing", &mut gap, 0.6..=1.8, Some(0.05), "×") {
+                    self.settings.lyrics.line_gap = gap;
                     *dirty = true;
                 }
             },
@@ -952,7 +1159,7 @@ impl OopyloApp {
             ui,
             pal,
             "Sources",
-            Some("Tried top to bottom; the first word-by-word match wins"),
+            Some("Top to bottom: syllable timing wins, then word, then line"),
             |ui| {
                 // (index, -1 up, +1 down, 0 remove) applied after the loop.
                 let mut action: Option<(usize, i32)> = None;
@@ -960,7 +1167,7 @@ impl OopyloApp {
                 for (i, src) in self.settings.lyrics.providers.iter().enumerate() {
                     let src = *src;
                     ui.horizontal(|ui| {
-                        ui.vertical((ui.available_width() - 130.0).max(120.0), |ui| {
+                        ui.vertical((ui.available_width() - 210.0).max(120.0), |ui| {
                             ui.label(src.label());
                             ui.caption(src.hint());
                         });
@@ -980,6 +1187,17 @@ impl OopyloApp {
                             if ui.add(Button::new("Remove").small()).clicked() {
                                 action = Some((i, 0));
                             }
+                            let words = self.settings.lyrics.word_mode.contains(&src);
+                            let mode = if words { "Word" } else { "Syllable" };
+                            if ui.add(Button::new(mode).small()).clicked() {
+                                if words {
+                                    self.settings.lyrics.word_mode.retain(|p| *p != src);
+                                } else {
+                                    self.settings.lyrics.word_mode.push(src);
+                                }
+                                self.lyrics_for_id = None;
+                                *dirty = true;
+                            }
                         });
                     });
                     ui.space(theme::SPACE_4);
@@ -995,7 +1213,7 @@ impl OopyloApp {
                     *dirty = true;
                 }
                 ui.space(theme::SPACE_4);
-                for row in crate::settings::LyricsProvider::ALL.chunks(4) {
+                for row in crate::settings::LyricsProvider::ALL.chunks(3) {
                     ui.horizontal(|ui| {
                         for &src in row {
                             let label = format!("Add {}", src.label());

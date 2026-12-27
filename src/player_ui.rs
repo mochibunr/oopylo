@@ -2,7 +2,7 @@
 //!
 //! One implementation of shuffle / previous / play-pause morph / next /
 //! repeat (with the repeat-one badge) consumed by the floating player
-//! bar, the compact rail player, Now Playing, and immersive lyrics, so
+//! bar, Now Playing, and immersive lyrics, so
 //! a transport fix lands everywhere at once. The pure layout helpers at
 //! the bottom are unit-tested geometry invariants.
 
@@ -178,7 +178,7 @@ pub(crate) fn play_button(
                 let pause_a = t.clamp(0.0, 1.0);
                 let play_a = 1.0 - pause_a;
                 let s = 0.3 + 0.7 * t.max(1.0 - t);
-                let icon = circle * 0.46 * s;
+                let icon = circle * 0.50 * s;
                 if play_a > 0.02 {
                     p.icon(c, icon, Icon::Play, pal.on_accent.fade(play_a));
                 }
@@ -322,25 +322,14 @@ pub(crate) fn bar_mode(bar_width: f32) -> BarMode {
     }
 }
 
-/// Bar width: the whole content column (the reference player bar spans the
-/// window bottom edge to edge, with its internal content padded instead).
-pub(crate) fn player_bar_width(main_w: f32) -> f32 {
-    main_w.max(120.0)
-}
-
-pub(crate) fn player_bar_x(main_x: f32, _main_w: f32, _bar_w: f32) -> f32 {
-    main_x
-}
-
 /// Width reserved for the right-hand actions in `mode`, counting the
 /// sleep badge slot (84pt) when a timer is on. Mirrors exactly what the
-/// bar draws: Full = fav (only with a track) + lyrics + queue +
-/// now-playing + studio + volume + ellipsis; Compact = studio + volume
-/// + ellipsis; Mini = ellipsis only.
-pub(crate) fn right_reserve(mode: BarMode, has_current: bool, sleep_on: bool) -> f32 {
+/// bar draws: Full = lyrics + queue + volume + ellipsis;
+/// Compact = volume + ellipsis; Mini = ellipsis only.
+pub(crate) fn right_reserve(mode: BarMode, _has_current: bool, sleep_on: bool) -> f32 {
     let buttons: f32 = match mode {
-        BarMode::Full => 6.0 + if has_current { 1.0 } else { 0.0 },
-        BarMode::Compact => 3.0,
+        BarMode::Full => 4.0,
+        BarMode::Compact => 2.0,
         BarMode::Mini => 1.0,
     };
     let items: f32 = buttons + if sleep_on { 1.0 } else { 0.0 };
@@ -355,15 +344,15 @@ pub(crate) fn left_wing(inner_w: f32, mode: BarMode) -> f32 {
     }
 }
 
-/// Transport group width at the bar's 30pt buttons / 40pt play / 4pt
-/// spacing: shuffle+prev+play+next+repeat (176), or prev+play+next (108).
+/// Transport group width at the bar's 36pt buttons / 60pt play / 4pt
+/// spacing: shuffle+prev+play+next+repeat (220), or prev+play+next (140).
 /// Must match what `transport_row` actually draws or Play drifts off
 /// center by half the difference.
 pub(crate) fn bar_transport_w(full: bool) -> f32 {
     if full {
-        176.0
+        220.0
     } else {
-        108.0
+        140.0
     }
 }
 
@@ -387,20 +376,18 @@ pub(crate) struct BarControls {
     pub lyrics: bool,
     pub queue: bool,
     pub now_playing: bool,
-    pub studio: bool,
     pub volume: bool,
     pub shuffle: bool,
     pub repeat: bool,
 }
 
-pub(crate) fn bar_controls(mode: BarMode, full_transport: bool, has_current: bool) -> BarControls {
+pub(crate) fn bar_controls(mode: BarMode, full_transport: bool, _has_current: bool) -> BarControls {
     let full = mode == BarMode::Full;
     BarControls {
-        favorite: full && has_current,
+        favorite: false,
         lyrics: full,
         queue: full,
-        now_playing: full,
-        studio: mode != BarMode::Mini,
+        now_playing: false,
         volume: mode != BarMode::Mini,
         shuffle: full_transport,
         repeat: full_transport,
@@ -467,27 +454,12 @@ mod layout_tests {
     }
 
     #[test]
-    fn bar_spans_the_content_column() {
-        // Full column width at every size, flush with its left edge.
-        assert_eq!(player_bar_width(800.0), 800.0);
-        assert_eq!(player_bar_width(2000.0), 2000.0);
-        assert_eq!(player_bar_width(600.0), 600.0);
-        assert_eq!(player_bar_x(300.0, 2000.0, 2000.0), 300.0);
-        assert_eq!(player_bar_x(200.0, 800.0, 800.0), 200.0);
-    }
-
-    #[test]
     fn right_reserve_counts_actions_and_sleep() {
-        // Full with a track: 7 buttons + 6 gaps of 2pt.
-        assert_eq!(right_reserve(BarMode::Full, true, false), 7.0 * 28.0 + 12.0);
-        // No track: the favorite drops out of the reserve too.
-        assert_eq!(
-            right_reserve(BarMode::Full, false, false),
-            6.0 * 28.0 + 10.0
-        );
+        // Full: lyrics, queue, volume, ellipsis + 3 gaps.
+        assert_eq!(right_reserve(BarMode::Full, true, false), 4.0 * 28.0 + 6.0);
         assert_eq!(
             right_reserve(BarMode::Compact, true, false),
-            3.0 * 28.0 + 4.0
+            2.0 * 28.0 + 2.0
         );
         assert_eq!(right_reserve(BarMode::Mini, true, false), 28.0);
         // Sleep badge: 84pt slot plus one more 2pt gap.
@@ -500,11 +472,15 @@ mod layout_tests {
     fn transport_full_needs_clearance_both_sides() {
         // Wide bar, no sleep: full transport fits with room to spare.
         assert!(transport_is_full(844.0, 270.0, 208.0, BarMode::Full));
-        // 720pt bar with the sleep badge reserved on the right: the
-        // right wing ends inside the group's edge, so shuffle/repeat
-        // drop (compact group stays clear).
+        // 720pt bar with the trimmed right cluster (lyrics, queue, volume,
+        // ellipsis) plus the sleep badge: both wings still clear the
+        // 220pt group by 8pt, so shuffle/repeat stay inline.
         let right = right_reserve(BarMode::Full, true, true);
-        assert!(!transport_is_full(704.0, 225.0, right, BarMode::Full));
+        assert_eq!(right, 204.0);
+        assert!(transport_is_full(704.0, 225.0, right, BarMode::Full));
+        // Either wing intruding on the group's edge drops shuffle/repeat.
+        assert!(!transport_is_full(844.0, 320.0, 208.0, BarMode::Full));
+        assert!(!transport_is_full(844.0, 270.0, 320.0, BarMode::Full));
         // Compact/Mini never get the full group.
         assert!(!transport_is_full(844.0, 270.0, 208.0, BarMode::Compact));
         assert!(!transport_is_full(844.0, 270.0, 208.0, BarMode::Mini));

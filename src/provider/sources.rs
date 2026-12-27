@@ -148,7 +148,12 @@ fn parse_lyrics_plus(v: &Value) -> Vec<LyricLine> {
             words.iter().map(|w| w.text.as_str()).collect::<String>()
         };
         if !text.trim().is_empty() {
-            out.push(LyricLine { start, text, words });
+            out.push(LyricLine {
+                start,
+                text,
+                words,
+                ..Default::default()
+            });
         }
     }
     out
@@ -297,6 +302,7 @@ fn parse_krc(text: &str) -> Vec<LyricLine> {
                 start: start / 1000.0,
                 text: line,
                 words,
+                ..Default::default()
             });
         }
     }
@@ -310,6 +316,176 @@ fn unescape(s: &str) -> String {
         .replace("&lt;", "<")
         .replace("&gt;", ">")
         .replace("&amp;", "&")
+}
+
+/// The catalogue entry matching title, artist and length.
+fn same_recording(track: &TrackItem, title: &str, artist: &str, secs: f64) -> bool {
+    names_overlap(&track.title, title)
+        && artists_overlap(&track.artist, artist)
+        && track
+            .duration_secs
+            .is_none_or(|d| (f64::from(d) - secs).abs() <= 3.0)
+}
+
+pub(super) async fn fetch_bini(client: &reqwest::Client, track: &TrackItem) -> Option<LyricsData> {
+    let duration = duration_param(track);
+    let query = track_query(track, &duration, ["track", "artist", "album", "duration"]);
+    let v = get_json(client, "https://lyrics-api.binimum.org/", &query).await?;
+    let text = |r: &Value, k: &str| r.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string();
+    let best = v
+        .get("results")?
+        .as_array()?
+        .iter()
+        .filter(|r| {
+            let secs = r.get("duration").and_then(|d| d.as_f64()).unwrap_or(0.0);
+            same_recording(track, &text(r, "track_name"), &text(r, "artist_name"), secs)
+        })
+        .min_by_key(|r| text(r, "timing_type") != "word")?;
+    let url = text(best, "lyricsUrl");
+    if !url.starts_with("https://") {
+        return None;
+    }
+    let resp = client
+        .get(&url)
+        .header("User-Agent", LYRICS_UA)
+        .timeout(LYRICS_TIMEOUT)
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    parse_ttml(&resp.text().await.ok()?).and_then(timed)
+}
+
+pub(super) async fn fetch_qq(client: &reqwest::Client, track: &TrackItem) -> Option<LyricsData> {
+    let duration = duration_param(track);
+    let query = track_query(track, &duration, ["s", "a", "al", "d"]);
+    let v = get_json(client, "https://lyrics-api.boidu.dev/qq/getLyrics", &query).await?;
+    timed(parse_qrc(v.get("lyrics")?.as_str()?))
+}
+
+/// Split `text(a,b)text(a,b)` (QRC) or `(a,b,0)text(a,b,0)text` (YRC) into
+/// timed words. `before` says the text precedes its tag.
+fn timed_words(body: &str, before: bool) -> Vec<LyricWord> {
+    // Byte ranges and start times of every well-formed tag.
+    let mut tags: Vec<(usize, usize, f64)> = Vec::new();
+    for (open, _) in body.match_indices('(') {
+        let Some(len) = body[open + 1..].find(')') else {
+            continue;
+        };
+        let inner = &body[open + 1..open + 1 + len];
+        let nums: Vec<&str> = inner.split(',').collect();
+        if (2..=3).contains(&nums.len()) && nums.iter().all(|n| n.trim().parse::<u64>().is_ok()) {
+            if let Ok(ms) = nums[0].trim().parse::<f64>() {
+                tags.push((open, open + len + 2, ms / 1000.0));
+            }
+        }
+    }
+    let mut words = Vec::new();
+    let mut last_end = 0;
+    for (i, &(open, end, start)) in tags.iter().enumerate() {
+        let text = if before {
+            &body[last_end..open]
+        } else {
+            &body[end..tags.get(i + 1).map_or(body.len(), |t| t.0)]
+        };
+        last_end = end;
+        if !text.is_empty() {
+            words.push(LyricWord {
+                start,
+                text: text.to_string(),
+            });
+        }
+    }
+    words
+}
+
+/// `[start,duration]` lines, shared by QRC and YRC.
+fn timed_lines(text: &str, before: bool) -> Vec<LyricLine> {
+    let mut out: Vec<LyricLine> = Vec::new();
+    for raw in text.lines() {
+        let Some((head, body)) = raw.strip_prefix('[').and_then(|l| l.split_once(']')) else {
+            continue;
+        };
+        let Some(start) = head.split(',').next().and_then(|n| n.parse::<f64>().ok()) else {
+            continue; // [ti:...] and friends
+        };
+        let words = timed_words(body, before);
+        let line: String = words.iter().map(|w| w.text.as_str()).collect();
+        // Credit lines such as "Composed by：...".
+        if line.trim().is_empty() || line.contains('：') || (out.is_empty() && line.contains(" - "))
+        {
+            continue;
+        }
+        out.push(LyricLine {
+            start: start / 1000.0,
+            text: line,
+            words,
+            ..Default::default()
+        });
+    }
+    out
+}
+
+/// The lyrics sit in an XML attribute with raw quotes and newlines, which an
+/// XML parser would reject or flatten.
+fn parse_qrc(xml: &str) -> Vec<LyricLine> {
+    let Some((_, rest)) = xml.split_once("LyricContent=\"") else {
+        return Vec::new();
+    };
+    let content = rest.rsplit_once("\"/>").map_or(rest, |(c, _)| c);
+    timed_lines(&unescape(content), true)
+}
+
+pub(super) async fn fetch_netease(
+    client: &reqwest::Client,
+    track: &TrackItem,
+) -> Option<LyricsData> {
+    let keyword = format!("{} {}", track.title, track.artist);
+    let found = get_json(
+        client,
+        "https://music.163.com/api/search/get",
+        &[("s", keyword.as_str()), ("type", "1"), ("limit", "10")],
+    )
+    .await?;
+    let id = found
+        .pointer("/result/songs")?
+        .as_array()?
+        .iter()
+        .find(|s| {
+            let title = s.get("name").and_then(|n| n.as_str()).unwrap_or("");
+            let artist = s
+                .pointer("/artists/0/name")
+                .and_then(|n| n.as_str())
+                .unwrap_or("");
+            let secs = s.get("duration").and_then(|d| d.as_f64()).unwrap_or(0.0) / 1000.0;
+            same_recording(track, title, artist, secs)
+        })?
+        .get("id")?
+        .as_u64()?
+        .to_string();
+    let v = get_json(
+        client,
+        "https://music.163.com/api/song/lyric/v1",
+        &[
+            ("id", id.as_str()),
+            ("lv", "0"),
+            ("yv", "0"),
+            ("tv", "0"),
+            ("rv", "0"),
+        ],
+    )
+    .await?;
+    let words = v
+        .pointer("/yrc/lyric")
+        .and_then(|l| l.as_str())
+        .map(|l| timed_lines(l, false))
+        .unwrap_or_default();
+    if !words.is_empty() {
+        return timed(words);
+    }
+    timed(parse_lrc(v.pointer("/lrc/lyric")?.as_str()?))
 }
 
 /// Drop upload noise such as "(Official Video)" that makes a search miss.
@@ -342,6 +518,18 @@ pub(super) fn clean_title(title: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_qrc_and_yrc_words() {
+        let qrc = parse_qrc(
+            "<Lyric_1 LyricContent=\"[ti:x]\n[27672,2784]I've (27672,200)been(27872,144)\"/>",
+        );
+        assert_eq!(qrc[0].text, "I've been");
+        assert_eq!(qrc[0].words[1].start, 27.872);
+        let yrc = timed_lines("[27360,1290](27360,240,0)I've (27600,90,0)been (Oh)", false);
+        assert_eq!(yrc[0].words.len(), 2);
+        assert_eq!(yrc[0].text, "I've been (Oh)");
+    }
 
     #[test]
     fn krc_words_are_absolute_and_credits_dropped() {

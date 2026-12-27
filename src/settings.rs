@@ -395,7 +395,11 @@ impl Default for AudioSettings {
     fn default() -> Self {
         Self {
             output_device: None,
-            buffer_ahead_secs: 5,
+            // 8 s of ahead (~2 MiB at 256 KiB/s model) gives a real
+            // cushion against mid-song stalls without making the first
+            // load feel heavy; the fetcher still starts playback after
+            // only ~96 KiB of header data.
+            buffer_ahead_secs: 8,
             verbose_audio_logging: false,
             eq_enabled: false,
             eq_preset: EqPreset::Flat,
@@ -417,6 +421,50 @@ pub enum LyricsAlign {
     Right,
 }
 
+/// Where the active line rests in the lyrics view.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LyricsPosition {
+    #[default]
+    Center,
+    Upper,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LyricsBackground {
+    /// Blurred cover art.
+    #[default]
+    Artwork,
+    /// Drifting washes of the cover's colours.
+    Gradient,
+    Black,
+    /// The app theme's own surface.
+    Theme,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LyricsWeight {
+    #[default]
+    Regular,
+    Medium,
+    Bold,
+}
+
+/// How the active lyric line is emphasized.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LyricsHighlight {
+    /// Word-by-word wipe (or full-line color when no word timings).
+    #[default]
+    Wipe,
+    /// Soft glow / elevated opacity on the whole active line.
+    SoftGlow,
+    /// Thin underline under the active line.
+    Underline,
+}
+
 /// Lyrics sources, tried in the user's saved order. The first result with
 /// word timings wins; a line/plain result is kept only as fallback
 /// (DEC-0027).
@@ -431,14 +479,20 @@ pub enum LyricsProvider {
     Lastwave,
     Amll,
     YtMusic,
+    BiniLyrics,
+    QqMusic,
+    NetEase,
 }
 
 impl LyricsProvider {
-    pub const ALL: [LyricsProvider; 8] = [
+    pub const ALL: [LyricsProvider; 11] = [
         Self::Lrclib,
         Self::BetterLyrics,
         Self::Unison,
+        Self::BiniLyrics,
         Self::LyricsPlus,
+        Self::QqMusic,
+        Self::NetEase,
         Self::Amll,
         Self::Lastwave,
         Self::Kugou,
@@ -455,6 +509,9 @@ impl LyricsProvider {
             Self::Lastwave => "LastWave",
             Self::Amll => "AMLL TTML",
             Self::YtMusic => "YouTube Music",
+            Self::BiniLyrics => "BiniLyrics",
+            Self::QqMusic => "QQ Music",
+            Self::NetEase => "NetEase Cloud Music",
         }
     }
 
@@ -468,6 +525,9 @@ impl LyricsProvider {
             Self::Lastwave => "Word-level timings, keyless",
             Self::Amll => "Community TTML with word timings",
             Self::YtMusic => "Official catalog lyrics by video id; text only",
+            Self::BiniLyrics => "Apple-style TTML catalogue",
+            Self::QqMusic => "Word timings, via Better Lyrics",
+            Self::NetEase => "Word timings, strong on Asian music",
         }
     }
 }
@@ -486,6 +546,161 @@ pub struct LyricsSettings {
     /// Which set of sources the saved list has seen (0 = the first four).
     #[serde(default)]
     pub providers_rev: u32,
+    /// Extra scale applied only to the active line (1.0 = same as neighbors
+    /// at dist 0; 1.15 ≈ previous hard-coded look). Clamped 1.0..=1.6.
+    #[serde(default = "default_active_boost")]
+    pub active_boost: f32,
+    /// Base opacity for distant (inactive) lines. Clamped 0.15..=0.7.
+    #[serde(default = "default_inactive_alpha")]
+    pub inactive_alpha: f32,
+    /// Multiplier on the vertical gap between lines. Clamped 0.6..=1.8.
+    #[serde(default = "default_line_gap")]
+    pub line_gap: f32,
+    /// How the currently sung line is emphasized.
+    #[serde(default)]
+    pub highlight: LyricsHighlight,
+    pub position: LyricsPosition,
+    /// Fade lines that were already sung more than upcoming ones.
+    pub dim_past: bool,
+    /// Paint sung words in the accent colour.
+    pub accent_words: bool,
+    /// Gaussian blur of lines already sung and still to come, in points.
+    pub blur_past: f32,
+    pub blur_next: f32,
+    pub background: LyricsBackground,
+    pub bg_dim: f32,
+    /// Opacity of the not-yet-sung part of the active line.
+    pub unsung_alpha: f32,
+    pub weight: LyricsWeight,
+    /// Every line the same size, as Apple Music does.
+    pub uniform_size: bool,
+    pub word_lift: bool,
+    pub glow: bool,
+    pub show_roman: bool,
+    pub online_roman: bool,
+    pub duet_sides: bool,
+    pub background_vocals: bool,
+    /// Sources shown word by word even when they time syllables.
+    pub word_mode: Vec<LyricsProvider>,
+}
+
+pub const LYRICS_PRESETS: [&str; 6] = [
+    "Apple Music",
+    "Apple Music Refined",
+    "Karaoke",
+    "Cinema",
+    "Minimal",
+    "Classic",
+];
+
+impl LyricsSettings {
+    /// Change only the look; sources, offset and romanization are kept.
+    pub fn apply_preset(&mut self, i: usize) {
+        let d = LyricsSettings::default();
+        let mut p = d.clone();
+        match i {
+            // Big uniform bold text, depth blur, moving cover colours.
+            0 => {
+                p.size = LyricsSizePct(90);
+                p.uniform_size = true;
+                p.weight = LyricsWeight::Bold;
+                p.position = LyricsPosition::Upper;
+                p.inactive_alpha = 0.36;
+                p.unsung_alpha = 0.36;
+                p.line_gap = 1.2;
+                p.blur_past = 8.0;
+                p.blur_next = 8.0;
+                p.background = LyricsBackground::Gradient;
+                p.bg_dim = 0.35;
+                p.word_lift = true;
+                p.glow = true;
+            }
+            // Same, but you can read ahead and contrast is higher.
+            1 => {
+                p.size = LyricsSizePct(84);
+                p.uniform_size = true;
+                p.weight = LyricsWeight::Bold;
+                p.position = LyricsPosition::Upper;
+                p.inactive_alpha = 0.46;
+                p.unsung_alpha = 0.46;
+                p.line_gap = 1.3;
+                p.blur_past = 8.0;
+                p.blur_next = 4.5;
+                p.dim_past = true;
+                p.background = LyricsBackground::Gradient;
+                p.bg_dim = 0.5;
+                p.word_lift = true;
+                p.glow = true;
+            }
+            2 => {
+                p.size = LyricsSizePct(86);
+                p.align = LyricsAlign::Center;
+                p.weight = LyricsWeight::Bold;
+                p.active_boost = 1.3;
+                p.accent_words = true;
+                p.highlight = LyricsHighlight::SoftGlow;
+                p.blur_past = 5.0;
+                p.blur_next = 5.0;
+                p.background = LyricsBackground::Gradient;
+                p.glow = true;
+            }
+            3 => {
+                p.size = LyricsSizePct(92);
+                p.align = LyricsAlign::Center;
+                p.uniform_size = true;
+                p.inactive_alpha = 0.25;
+                p.blur_past = 10.0;
+                p.blur_next = 10.0;
+                p.bg_dim = 0.75;
+            }
+            4 => {
+                p.align = LyricsAlign::Center;
+                p.uniform_size = true;
+                p.inactive_alpha = 0.22;
+                p.line_gap = 1.4;
+                p.background = LyricsBackground::Black;
+            }
+            5 => {}
+            _ => return,
+        }
+        self.size = p.size;
+        self.align = p.align;
+        self.active_boost = p.active_boost;
+        self.inactive_alpha = p.inactive_alpha;
+        self.line_gap = p.line_gap;
+        self.highlight = p.highlight;
+        self.position = p.position;
+        self.dim_past = p.dim_past;
+        self.accent_words = p.accent_words;
+        self.blur_past = p.blur_past;
+        self.blur_next = p.blur_next;
+        self.background = p.background;
+        self.bg_dim = p.bg_dim;
+        self.unsung_alpha = p.unsung_alpha;
+        self.weight = p.weight;
+        self.uniform_size = p.uniform_size;
+        self.word_lift = p.word_lift;
+        self.glow = p.glow;
+    }
+
+    /// The preset matching the current look, if any.
+    pub fn preset(&self) -> Option<usize> {
+        (0..LYRICS_PRESETS.len()).find(|&i| {
+            let mut same = self.clone();
+            same.apply_preset(i);
+            same == *self
+        })
+    }
+}
+
+fn default_active_boost() -> f32 {
+    1.15
+}
+fn default_inactive_alpha() -> f32 {
+    0.40
+}
+fn default_line_gap() -> f32 {
+    1.0
 }
 
 impl Default for LyricsSettings {
@@ -497,7 +712,28 @@ impl Default for LyricsSettings {
             default_offset: 0.0,
             backdrop_blur: 28.0,
             providers: LyricsProvider::ALL.to_vec(),
-            providers_rev: 1,
+            providers_rev: 2,
+            active_boost: default_active_boost(),
+            inactive_alpha: default_inactive_alpha(),
+            line_gap: default_line_gap(),
+            highlight: LyricsHighlight::default(),
+            position: LyricsPosition::default(),
+            dim_past: false,
+            accent_words: false,
+            blur_past: 0.0,
+            blur_next: 0.0,
+            background: LyricsBackground::Artwork,
+            bg_dim: 0.62,
+            unsung_alpha: 0.4,
+            weight: LyricsWeight::Regular,
+            uniform_size: false,
+            word_lift: false,
+            glow: false,
+            show_roman: true,
+            online_roman: false,
+            duet_sides: true,
+            background_vocals: true,
+            word_mode: Vec::new(),
         }
     }
 }
@@ -678,14 +914,19 @@ impl Settings {
         if providers.is_empty() {
             providers = LyricsProvider::ALL.to_vec();
         }
+        for blur in [&mut self.lyrics.blur_past, &mut self.lyrics.blur_next] {
+            *blur = blur.clamp(0.0, 14.0);
+        }
+        self.lyrics.bg_dim = self.lyrics.bg_dim.clamp(0.0, 0.9);
+        self.lyrics.unsung_alpha = self.lyrics.unsung_alpha.clamp(0.15, 0.8);
         // A list saved before the new sources existed gains them once.
-        if self.lyrics.providers_rev < 1 {
+        if self.lyrics.providers_rev < 2 {
             for p in LyricsProvider::ALL {
                 if !providers.contains(&p) {
                     providers.push(p);
                 }
             }
-            self.lyrics.providers_rev = 1;
+            self.lyrics.providers_rev = 2;
         }
         self.lyrics.providers = providers;
         self.home.cards_per_shelf = self.home.cards_per_shelf.clamp(3, 6);
@@ -718,6 +959,21 @@ impl Settings {
             0.0
         };
         self.lyrics.default_offset = self.lyrics.default_offset.clamp(-5.0, 5.0);
+        self.lyrics.active_boost = if self.lyrics.active_boost.is_finite() {
+            self.lyrics.active_boost.clamp(1.0, 1.6)
+        } else {
+            default_active_boost()
+        };
+        self.lyrics.inactive_alpha = if self.lyrics.inactive_alpha.is_finite() {
+            self.lyrics.inactive_alpha.clamp(0.15, 0.7)
+        } else {
+            default_inactive_alpha()
+        };
+        self.lyrics.line_gap = if self.lyrics.line_gap.is_finite() {
+            self.lyrics.line_gap.clamp(0.6, 1.8)
+        } else {
+            default_line_gap()
+        };
         self.appearance.seek_bar = self.appearance.seek_bar.sanitized();
         // Region: a 2-letter uppercase ASCII code, else the source default.
         let r = self.system.region.trim().to_ascii_uppercase();
@@ -776,7 +1032,7 @@ mod tests {
         assert_eq!(s.version, CURRENT_VERSION);
         assert_eq!(s.appearance.theme, ThemeMode::Dark);
         assert_eq!(s.playback.default_volume, 0.4);
-        assert_eq!(s.audio.buffer_ahead_secs, 5, "new fields take defaults");
+        assert_eq!(s.audio.buffer_ahead_secs, 8, "new fields take defaults");
         assert_eq!(s.storage.cache_cap_mb, 512);
         assert_eq!(
             s.lyrics.providers,

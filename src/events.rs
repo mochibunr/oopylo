@@ -1,7 +1,5 @@
 //! Provider and OS-media event handling: applied once per frame.
 
-use std::collections::HashSet;
-
 use rust_glass::prelude::*;
 
 use crate::provider::{Command, Event};
@@ -162,6 +160,15 @@ impl OopyloApp {
                     self.pending_query = None;
                     self.status = message;
                 }
+                Event::BrowseFailed(msg) => {
+                    if let Some(p) = &mut self.album_page {
+                        p.loading = false;
+                    }
+                    if let Some(p) = &mut self.artist_page {
+                        p.loading = false;
+                    }
+                    self.status = msg;
+                }
                 Event::Failed(msg) => {
                     self.loading = false;
                     // A failed browse load must not spin forever.
@@ -254,7 +261,12 @@ impl OopyloApp {
                 } => {
                     self.art_pending = self.art_pending.saturating_sub(1);
                     if width > 0 && height > 0 && rgba.len() >= (width * height * 4) as usize {
+                        let rgba_copy = rgba.clone();
                         let id = ctx.add_image(width, height, rgba);
+                        self.art_colors.insert(
+                            video_id.clone(),
+                            crate::lyrics_fx::art_colors(width, height, &rgba_copy),
+                        );
                         self.artwork.insert(video_id, id);
                     } else if self.artwork_retried.insert(video_id.clone()) {
                         // One retry for a transient failure; more would
@@ -334,42 +346,57 @@ impl OopyloApp {
                     if self.settings.playback.smart_queue
                         && self.current_id().as_deref() == Some(for_video_id.as_str())
                     {
-                        let mut existing: HashSet<String> = self
+                        let before: std::collections::HashSet<String> = self
                             .library
                             .queue
                             .iter()
                             .map(|t| t.video_id.clone())
                             .collect();
-                        existing.insert(for_video_id);
-                        // The provider already rotated the batch by the
-                        // request round; add its whole supply (up to 20).
+                        let mut q = crate::queue::Queue {
+                            items: std::mem::take(&mut self.library.queue),
+                            index: self.queue_pos,
+                            rec_start: self.library.autoplay_from,
+                            ..crate::queue::Queue::new()
+                        };
+                        if let Some(rs) = self.library.autoplay_from {
+                            for t in q.items.iter().skip(rs) {
+                                q.generated.insert(t.video_id.clone());
+                            }
+                        }
+                        // EchoMusic appendGenerated: id + same-song dedupe.
+                        q.append_generated(&tracks);
                         let mut added = 0usize;
-                        for t in tracks {
-                            if added >= 20 {
-                                break;
-                            }
-                            if !existing.insert(t.video_id.clone()) {
-                                continue;
-                            }
-                            // A re-upload of a song already queued is the
-                            // same song, not variety.
-                            if self
-                                .library
-                                .queue
-                                .iter()
-                                .any(|q| crate::track::same_song(q, &t))
-                            {
-                                continue;
-                            }
+                        for t in q.items.iter().filter(|t| !before.contains(&t.video_id)) {
                             self.smart_added.insert(t.video_id.clone());
-                            self.library.queue.push(t);
                             added += 1;
                         }
+                        self.queue_pos = q.index;
+                        self.library.autoplay_from = q.rec_start;
+                        self.library.queue = q.items;
+                        if added == 0 && self.radio_retries < 2 {
+                            // Empty batch: let the refill check ask again.
+                            self.radio_retries += 1;
+                            self.smart_queue_for_id = None;
+                        }
                         if added > 0 {
+                            self.radio_retries = 0;
                             self.invalidate_bag();
                             self.save_library();
-                            self.pending_toast =
-                                Some(format!("Smart queue: added {added} fresh songs"));
+                            self.pending_toast = Some(format!("Autoplay: +{added} similar songs"));
+                            if let Some(pos) = self.queue_pos {
+                                for offset in 1..=3 {
+                                    if let Some(t) = self.library.queue.get(pos + offset).cloned() {
+                                        let _ = self
+                                            .provider
+                                            .cmd
+                                            .send(crate::provider::Command::Prefetch(t));
+                                    }
+                                }
+                            }
+                            // The batch arrived after the queue ran out.
+                            if self.transport.state == Transport::Ended {
+                                self.next_track(false);
+                            }
                         }
                     }
                 }

@@ -209,7 +209,7 @@ pub(crate) fn draw_shuffle_glyph(p: &mut Painter<'_>, center: Vec2, size: f32, c
 /// glyph): arcs at 15-18px merge into a blob, lines stay crisp.
 pub(crate) fn draw_repeat_glyph(p: &mut Painter<'_>, center: Vec2, size: f32, color: Color) {
     let u = size / 24.0;
-    let w = (size * 0.10).max(1.3);
+    let w = (size * 0.13).max(1.5);
     let x0 = center.x - 8.0 * u;
     let x1 = center.x + 8.0 * u;
     let y0 = center.y - 5.0 * u;
@@ -364,7 +364,7 @@ fn row_menu(
             *chosen = Some(RowAction::PlayNext);
         }
         if ui
-            .add(MenuItem::new("Add to queue").icon(Icon::Layers))
+            .add(MenuItem::new("Add to queue").icon(Icon::Queue))
             .clicked()
         {
             *chosen = Some(RowAction::AddQueue);

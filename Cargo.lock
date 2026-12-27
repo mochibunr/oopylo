@@ -2581,7 +2581,7 @@ checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 
 [[package]]
 name = "oopylo"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
  "flate2",
@@ -3393,8 +3393,6 @@ checksum = "342e1478a6e1c839e7405033eabfdc954d4d5dabd39f34e83420a43a95acfb04"
 [[package]]
 name = "rust-glass"
 version = "0.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3d2c51fdb7faa82a44e4829121ad8a3c378ff8daa7ad926c8f4bb770b0b04a5e"
 dependencies = [
  "accesskit",
  "accesskit_winit",

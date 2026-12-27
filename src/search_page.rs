@@ -2,9 +2,19 @@ use std::collections::HashSet;
 
 use rust_glass::prelude::*;
 
+use crate::provider::Command;
 use crate::rows::RowKind;
+use crate::track::TrackItem;
 use crate::views::{self, empty_state, track_list, ViewOutcome};
 use crate::{OopyloApp, SearchCat};
+
+/// One album or artist search result.
+struct Card {
+    id: String,
+    title: String,
+    sub: String,
+    thumbnail: Option<String>,
+}
 
 impl OopyloApp {
     #[allow(clippy::too_many_arguments)]
@@ -144,26 +154,42 @@ impl OopyloApp {
         } else {
             match self.search_cat {
                 SearchCat::Albums => {
-                    for a in self.album_results.iter() {
-                        let meta = match (&a.artist, a.year.as_deref()) {
-                            (Some(ar), Some(y)) => format!("{ar} · {y}"),
-                            (Some(ar), None) => ar.clone(),
-                            (None, Some(y)) => y.to_string(),
-                            (None, None) => String::new(),
-                        };
-                        if ui
-                            .button(format!("{}\n{}", a.title, meta).as_str())
-                            .clicked()
-                        {
-                            *album_open_flag = Some(a.browse_id.clone());
-                        }
+                    let cards: Vec<Card> = self
+                        .album_results
+                        .iter()
+                        .map(|a| Card {
+                            id: a.browse_id.clone(),
+                            title: a.title.clone(),
+                            sub: match (&a.artist, a.year.as_deref()) {
+                                (Some(ar), Some(y)) => format!("{ar} · {y}"),
+                                (Some(ar), None) => ar.clone(),
+                                (None, Some(y)) => y.to_string(),
+                                (None, None) => String::new(),
+                            },
+                            thumbnail: a.thumbnail.clone(),
+                        })
+                        .collect();
+                    if let Some(id) = self.result_cards(ui, "albums", &cards, 8.0, bottom) {
+                        *album_open_flag = Some(id);
                     }
                 }
                 SearchCat::Artists => {
-                    for a in self.artist_results.iter() {
-                        if ui.button(a.name.as_str()).clicked() {
-                            *artist_open_flag = Some(a.browse_id.clone());
-                        }
+                    let cards: Vec<Card> = self
+                        .artist_results
+                        .iter()
+                        .map(|a| Card {
+                            id: a.browse_id.clone(),
+                            title: a.name.clone(),
+                            sub: a
+                                .subscribers
+                                .clone()
+                                .unwrap_or_else(|| "Artist".to_string()),
+                            thumbnail: a.thumbnail.clone(),
+                        })
+                        .collect();
+                    // Artists are round, albums square.
+                    if let Some(id) = self.result_cards(ui, "artists", &cards, 26.0, bottom) {
+                        *artist_open_flag = Some(id);
                     }
                 }
                 SearchCat::Songs => {
@@ -185,5 +211,82 @@ impl OopyloApp {
                 }
             }
         }
+    }
+
+    /// Picture rows for album and artist results. Returns the clicked id.
+    fn result_cards(
+        &mut self,
+        ui: &mut Ui,
+        list: &'static str,
+        cards: &[Card],
+        corner: f32,
+        bottom: f32,
+    ) -> Option<String> {
+        let pal = self.palette();
+        let mut clicked = None;
+        ScrollArea::new()
+            .id(list)
+            .insets(0.0, bottom)
+            .fade(24.0, 24.0)
+            .show(ui, |ui| {
+                for card in cards {
+                    let key = format!("browse:{}", card.id);
+                    let art = self.artwork.get(&key).copied();
+                    if art.is_none() {
+                        self.request_card_art(key, card.thumbnail.as_deref());
+                    }
+                    let title =
+                        ui.layout_text(&card.title, &TextStyle::new(15.0).weight(Weight::Medium));
+                    let sub = ui.layout_text(&card.sub, &TextStyle::new(13.0));
+                    let resp = ui.allocate_response(vec2(ui.available_width(), 64.0), Sense::Click);
+                    let r = resp.rect;
+                    let pic = rect(r.min.x + 8.0, r.center().y - 26.0, 52.0, 52.0);
+                    let mut p = ui.painter();
+                    if resp.hovered() {
+                        p.fill(r, Corner::Radius(10.0), pal.hover);
+                    }
+                    match art {
+                        Some(id) => {
+                            let uv = rect(0.0, 0.0, 1.0, 1.0);
+                            p.image(pic, Corner::Radius(corner), id, uv, Color::WHITE);
+                        }
+                        None => {
+                            p.fill(pic, Corner::Radius(corner), pal.surface_raised);
+                        }
+                    }
+                    let x = pic.max.x + 14.0;
+                    p.text(
+                        vec2(x, r.center().y - title.size.y),
+                        &title,
+                        pal.text_primary,
+                    );
+                    p.text(vec2(x, r.center().y + 3.0), &sub, pal.text_secondary);
+                    if resp.clicked() {
+                        clicked = Some(card.id.clone());
+                    }
+                }
+            });
+        clicked
+    }
+
+    fn request_card_art(&mut self, key: String, thumbnail: Option<&str>) {
+        let Some(url) = thumbnail else {
+            return;
+        };
+        if !self.artwork_requested.insert(key.clone()) {
+            return;
+        }
+        self.art_pending += 1;
+        let _ = self.provider.cmd.send(Command::Artwork(TrackItem {
+            video_id: key,
+            title: String::new(),
+            artist: String::new(),
+            album: None,
+            album_id: None,
+            artist_id: None,
+            duration: None,
+            duration_secs: None,
+            artwork: Some(url.to_string()),
+        }));
     }
 }

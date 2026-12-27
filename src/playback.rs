@@ -83,18 +83,21 @@ impl OopyloApp {
     /// Move a queue entry from one index to another, keeping `queue_pos`
     /// pointing at the same track. Used by drag-reorder and the row menu.
     pub(crate) fn queue_move(&mut self, from: usize, to: usize) {
-        let len = self.library.queue.len();
-        if from >= len || to >= len || from == to {
-            return;
-        }
-        let item = self.library.queue.remove(from);
-        self.library.queue.insert(to, item);
-        self.queue_pos = match self.queue_pos {
-            Some(p) if p == from => Some(to),
-            Some(p) if from < p && to >= p => Some(p - 1),
-            Some(p) if from > p && to <= p => Some(p + 1),
-            other => other,
+        let mut q = crate::queue::Queue {
+            items: std::mem::take(&mut self.library.queue),
+            index: self.queue_pos,
+            rec_start: self.library.autoplay_from,
+            ..crate::queue::Queue::new()
         };
+        if let Some(rs) = self.library.autoplay_from {
+            for t in q.items.iter().skip(rs) {
+                q.generated.insert(t.video_id.clone());
+            }
+        }
+        q.move_row(from, to);
+        self.queue_pos = q.index;
+        self.library.autoplay_from = q.rec_start;
+        self.library.queue = q.items;
         self.invalidate_bag();
         self.save_library();
     }
@@ -172,15 +175,24 @@ impl OopyloApp {
             self.skip_failed_track("provider unavailable");
             return;
         }
-        // Warm the next queue track's stream URL while this one plays:
-        // clicking Next then skips the resolve round trip (cached URLs
-        // are reused until they near expiry).
+        // Warm the next two queue tracks' stream URLs while this one plays.
+        // Prefetching two deep covers a manual Next plus one more, and
+        // keeps Smart Queue tails from stalling on resolve latency.
+        // Cached URLs are reused until they near expiry.
         if let Some(pos) = self.queue_pos {
-            if let Some(next) = self.library.queue.get(pos + 1).cloned() {
-                let _ = self
-                    .provider
-                    .cmd
-                    .send(crate::provider::Command::Prefetch(next));
+            // Under shuffle the next songs come from the bag, not the list.
+            let upcoming: Vec<usize> = if self.library.shuffle && !self.shuffle_bag.is_empty() {
+                self.shuffle_bag.iter().take(2).copied().collect()
+            } else {
+                vec![pos + 1, pos + 2]
+            };
+            for i in upcoming {
+                if let Some(next) = self.library.queue.get(i).cloned() {
+                    let _ = self
+                        .provider
+                        .cmd
+                        .send(crate::provider::Command::Prefetch(next));
+                }
             }
         }
     }
@@ -273,15 +285,15 @@ impl OopyloApp {
     }
 
     /// True when playback stopped on a failed track and Retry should show:
-    /// one condition shared by the floating bar, the rail player, and the
-    /// bar-height reservation in main.rs.
+    /// one condition shared by the floating bar and its height reservation
+    /// in main.rs.
     pub(crate) fn show_retry(&self) -> bool {
         matches!(self.transport.state, Transport::Idle | Transport::Failed)
             && self.failed_track.is_some()
     }
 
     /// Retry the failed track at the position where it stopped. Shared by
-    /// the floating bar and the vertical rail player.
+    /// the floating bar's retry control.
     pub(crate) fn retry_failed_track(&mut self) {
         if let Some(track) = self.failed_track.clone() {
             self.reset_skip_guard();
@@ -304,24 +316,11 @@ impl OopyloApp {
         self.invalidate_bag();
     }
 
-    /// Drop the unplayed Smart Queue additions from the previous listening
-    /// cycle. A new explicit pick should give a different queue, not the old
-    /// radio tail with more songs piled on top.
+    /// Drop the unplayed radio/autoplay tail.
     pub(crate) fn refresh_smart_tail(&mut self) {
-        if self.smart_added.is_empty() {
-            return;
-        }
-        if let Some(pos) = self.queue_pos {
-            let mut i = self.library.queue.len();
-            while i > pos + 1 {
-                i -= 1;
-                if self.smart_added.contains(&self.library.queue[i].video_id) {
-                    self.library.queue.remove(i);
-                }
-            }
-            self.invalidate_bag();
-        }
+        self.library.clear_autoplay();
         self.smart_added.clear();
+        self.invalidate_bag();
     }
 
     /// Skip the current unplayable track and advance to the next unfailed track
@@ -484,7 +483,7 @@ impl OopyloApp {
     /// No audio position progress for `STALL_SECS` counts as a dead stream and
     /// enters the normal failure path (fallback, auto-skip, or a Retry state).
     pub(crate) fn watch_stream_stall(&mut self, now: f64) {
-        const STALL_SECS: f64 = 15.0;
+        const STALL_SECS: f64 = 20.0;
         if !matches!(
             self.transport.state,
             Transport::Reconnecting | Transport::Buffering
@@ -493,9 +492,13 @@ impl OopyloApp {
             return;
         }
         let pos = self.audio.position();
+        // Bytes arriving count as progress too, not only audio moving.
+        let ahead = self.audio.buffer_health().map_or(0, |h| h.1);
         match self.stall_check {
-            Some((_, at)) if pos > at => self.stall_check = Some((now, pos)),
-            Some((since, _)) if now - since >= STALL_SECS => {
+            Some((_, at, had)) if pos > at || ahead > had => {
+                self.stall_check = Some((now, pos, ahead))
+            }
+            Some((since, _, _)) if now - since >= STALL_SECS => {
                 self.stall_check = None;
                 logging::audio_always(format!(
                     "stream stalled for {STALL_SECS:.0} s without progress; recovering"
@@ -503,7 +506,7 @@ impl OopyloApp {
                 self.skip_failed_track("stream stalled");
             }
             Some(_) => {}
-            None => self.stall_check = Some((now, pos)),
+            None => self.stall_check = Some((now, pos, ahead)),
         }
     }
 
@@ -602,20 +605,18 @@ impl OopyloApp {
         }
     }
 
-    /// Play a found track; append just that track to the queue if absent
-    /// (queue_pos = its existing slot, or the new tail slot).
-    /// Play a playlist as the queue: the queue becomes exactly the
-    /// playlist's tracks in playlist order, with `start` as the current
-    /// position (`shuffle` also flips the shuffle setting on).
+    /// Play a playlist as the queue (YouTube Music / Spotify): the queue
+    /// becomes exactly the playlist's tracks, `start` is Now playing, and
+    /// any previous Up next / radio tail is discarded. Smart Queue may
+    /// refill after the last playlist track when enabled.
     pub(crate) fn play_playlist(&mut self, index: usize, start: usize, shuffle: bool) {
         let tracks = match self.library.playlists.get(index) {
             Some(p) if !p.tracks.is_empty() => p.tracks.clone(),
             _ => return,
         };
-        // The playlist replaces the queue: the old Smart Queue tail is gone.
         self.smart_added.clear();
-        self.library.queue = tracks;
-        let start = start.min(self.library.queue.len() - 1);
+        self.smart_queue_for_id = None;
+        let start = self.library.replace_queue(tracks, start);
         if shuffle {
             self.library.shuffle = true;
         }
@@ -627,25 +628,56 @@ impl OopyloApp {
         self.save_library();
     }
 
-    pub(crate) fn play_found_track(&mut self, track: TrackItem) {
-        self.refresh_smart_tail();
+    /// Play an album / artist top list / arbitrary track list the same way
+    /// a playlist plays: the list *is* the new queue.
+    pub(crate) fn play_track_list(&mut self, tracks: Vec<TrackItem>, start: usize, shuffle: bool) {
+        if tracks.is_empty() {
+            return;
+        }
+        self.smart_added.clear();
+        self.smart_queue_for_id = None;
+        let start = self.library.replace_queue(tracks, start);
+        if shuffle {
+            self.library.shuffle = true;
+        }
+        self.queue_pos = Some(start);
         self.reset_skip_guard();
         self.anchor_to_selection();
-        match self.library.queue_index_of(&track.video_id) {
-            Some(idx) => self.queue_pos = Some(idx),
-            None => {
-                self.library.add_to_queue(&track);
-                // The queue dedupes the same song under another video ID, so
-                // the new track may not be at the tail: find its real slot.
-                self.queue_pos = self
-                    .library
-                    .queue
-                    .iter()
-                    .position(|t| crate::track::same_song(t, &track));
-            }
-        }
+        let track = self.library.queue[start].clone();
         self.start_track(track, true);
         self.save_library();
+    }
+
+    /// Play a single track the YouTube Music way:
+    /// 1. Drop the old radio tail and any leftover Up next after current.
+    /// 2. Make this track the only (or current) item.
+    /// 3. Start radio/autoplay from it so similar songs fill Up next.
+    ///
+    /// Matches ytm-rs: "Playing a song from search now starts a radio of
+    /// similar songs, like YouTube Music."
+    pub(crate) fn play_found_track(&mut self, track: TrackItem) {
+        self.refresh_smart_tail();
+        self.smart_queue_for_id = None;
+        self.reset_skip_guard();
+        self.anchor_to_selection();
+
+        // Fresh context: this song alone, radio will append after it.
+        let start = self.library.replace_queue(vec![track.clone()], 0);
+        self.queue_pos = Some(start);
+        self.start_track(track.clone(), true);
+        self.save_library();
+
+        // Kick radio immediately so Up next is not empty while the first
+        // song plays (YTM / ytm-rs behaviour).
+        if self.settings.playback.smart_queue {
+            self.smart_queue_for_id = Some(track.video_id.clone());
+            let round = self.smart_queue_round;
+            self.smart_queue_round = self.smart_queue_round.wrapping_add(1);
+            let taste = self.taste_artists();
+            let _ = self.provider.cmd.send(crate::provider::Command::Related(
+                track, round, taste, false,
+            ));
+        }
     }
 
     pub(crate) fn toggle_playback(&mut self) {
@@ -997,6 +1029,12 @@ impl OopyloApp {
         if self.lyrics_for_id.as_deref() == Some(cur.video_id.as_str()) {
             return;
         }
+        crate::provider::set_lyrics_options(
+            self.settings.lyrics.online_roman,
+            &self.settings.lyrics.word_mode,
+        );
+        self.lyrics_wrap_cache = None;
+        self.lyrics_velocity = 0.0;
         self.lyrics_following = true;
         self.lyrics_jump_center = false;
         self.lyrics_for_id = Some(cur.video_id.clone());
@@ -1168,18 +1206,45 @@ impl OopyloApp {
                     let pi = self.folder.wrapping_sub(crate::F_PLAYLIST_BASE);
                     self.play_playlist(pi, idx, false);
                 }
+                RowKind::Album => {
+                    if let Some(page) = self.album_page.as_ref() {
+                        self.play_track_list(page.tracks.clone(), idx, false);
+                    }
+                }
+                RowKind::ArtistTop => {
+                    if let Some(page) = self.artist_page.as_ref() {
+                        self.play_track_list(page.top.clone(), idx, false);
+                    }
+                }
                 _ => self.play_found_track(track),
             },
             RowAction::PlayNext => {
-                if self.library.play_next(&track, self.queue_pos) {
-                    self.invalidate_bag();
-                    self.save_library();
-                    self.pending_toast = Some(format!("Play next: {}", track.title));
-                } else {
-                    self.pending_toast = Some("Already in queue".to_string());
+                // YTM/Spotify: insert (or move) immediately after Now playing.
+                let moved_from = self
+                    .library
+                    .queue
+                    .iter()
+                    .position(|t| crate::track::same_song(t, &track));
+                match self.library.play_next(&track, self.queue_pos) {
+                    Some(_idx) => {
+                        // Moving a track that sat *before* the playhead
+                        // shifts the playhead down by one.
+                        if let (Some(from), Some(p)) = (moved_from, self.queue_pos) {
+                            if from < p {
+                                self.queue_pos = Some(p - 1);
+                            }
+                        }
+                        self.invalidate_bag();
+                        self.save_library();
+                        self.pending_toast = Some(format!("Play next: {}", track.title));
+                    }
+                    None => {
+                        self.pending_toast = Some("Could not queue".to_string());
+                    }
                 }
             }
             RowAction::AddQueue => {
+                // Append to user Up next, before the radio/autoplay section.
                 if self.library.add_to_queue(&track) {
                     self.invalidate_bag();
                     self.save_library();
@@ -1217,12 +1282,49 @@ impl OopyloApp {
                         }
                         undo.label = format!("Removed from queue: {}", track.title);
                         undo.queue = Some((self.library.queue.clone(), self.queue_pos));
+                        let was_current = self.queue_pos == Some(idx);
                         queue::remove(&mut self.library.queue, idx);
+                        // Keep autoplay boundary honest after a removal.
+                        if let Some(af) = self.library.autoplay_from.as_mut() {
+                            if idx < *af {
+                                *af = af.saturating_sub(1);
+                            } else if idx == *af {
+                                // Removed the first autoplay row; boundary
+                                // stays at this index (next radio song).
+                            }
+                            if *af >= self.library.queue.len() {
+                                self.library.autoplay_from = None;
+                            }
+                        }
                         self.queue_pos = match self.queue_pos {
                             Some(p) if idx < p => Some(p - 1),
-                            Some(p) if idx == p => None,
+                            // Removing the playing track: keep the queue
+                            // anchored. The index that slid into this slot
+                            // is the old next (or None if the queue emptied).
+                            Some(p) if idx == p => {
+                                if self.library.queue.is_empty() {
+                                    None
+                                } else if p < self.library.queue.len() {
+                                    Some(p)
+                                } else {
+                                    Some(self.library.queue.len() - 1)
+                                }
+                            }
                             other => other,
                         };
+                        // If we just deleted the playing track, advance to
+                        // whatever now sits at queue_pos (or stop cleanly).
+                        if was_current {
+                            if let Some(new_pos) = self.queue_pos {
+                                let next = self.library.queue[new_pos].clone();
+                                self.start_track(next, true);
+                            } else {
+                                self.audio.release();
+                                self.current_track = None;
+                                self.transport.state = crate::transport::Transport::Ended;
+                                self.status = "Queue finished".to_string();
+                            }
+                        }
                     }
                     RowKind::Playlist => {
                         let pi = self.folder.wrapping_sub(crate::F_PLAYLIST_BASE);

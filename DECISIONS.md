@@ -241,7 +241,7 @@ Append-only log of choices that shape this project. Its job: stop agents (and hu
 
 ### DEC-0021: MIT license for the code; vertical rail player replaces the capsule in the compact sidebar
 - **Date:** 2026-12-18
-- **Status:** Accepted
+- **Status:** Accepted (vertical player superseded by DEC-0060; MIT license remains)
 - **Decided by:** User
 - **Context:** The repo had no LICENSE. In the compact rail the bottom of the sidebar was dead space and the only player was the horizontal capsule in the content column, which is far from the nav controls and wastes the rail width.
 - **Decision:** License the source under MIT (standard text, Copyright (c) 2026 oopylo contributors); the license covers code only, not the unofficial YouTube source or audio (README legal unchanged on that). When the sidebar is settled in the compact rail (persisted rail width or narrow-window forced rail), a vertical player occupies the reserved bottom zone of the rail (artwork → title/artist → seek → elapsed/total → large play → prev/next → shuffle/repeat, all with tooltips), grows in over the second half of the collapse (zone reservation scales with openness), and the horizontal capsule crossfades out on the same openness curve (capsule_t), including the content bottom inset.
@@ -611,13 +611,23 @@ Append-only log of choices that shape this project. Its job: stop agents (and hu
 
 ### DEC-0058: Player bar follows the reference: full-width, two rows, track chip, times-flanked seek
 - **Date:** 2026-12-23
-- **Status:** Accepted
+- **Status:** Superseded by DEC-0060
 - **Decided by:** User (pasted Echo's player bar: "i want the player to be like the image i gave you")
 - **Context:** DEC-0048 made the player a slim centered single-row card (≤860pt) with the transport overlaid and the scrub hugging the top edge. The reference shows a different composition: the bar spans the whole window bottom, the track info sits in its own rounded chip with artwork inside, the transport (with a large circular play button) is centered above, a right cluster holds secondary actions, and a second row holds elapsed | seek | total.
 - **Decision:** The bar spans the content column (no 860pt cap, flush left with the main column), floats 12pt above the bottom with the 18pt corner, and is two rows: (1) a track chip - rounded surface at 6% on-surface tint holding a 36pt artwork and title/artist fitted by measured width, whole chip opens Now Playing - plus the dead-center transport overlay (30pt buttons, 40pt play circle, 4pt spacing; `bar_transport_w` synced to 176/108) and the right action cluster; (2) elapsed caption | seek strip (22pt, style-driven, hover preview above) | total caption. Height is 86pt (114pt while Retry shows). The overflow menu, auto-hide pill, idle fade, sleep badge and modes (Full/Compact/Mini trims) are unchanged.
 - **Alternatives rejected:** Keeping the 860pt cap (the reference is full-width); a flush-to-edge bar with top-only rounding (rust-glass `Corner` is uniform per Panel, and the floating 12pt margin is the app's existing language); keeping times in the subtitle (the reference puts them at the seek row's ends where they are always visible).
 - **Consequences:** The seek scrub returns from the top edge to the bottom row (the top-edge experiment is superseded). The geometry test now asserts the bar equals the content column instead of a 860pt cap, and the play-center assertion caught `bar_transport_w` drifting from the drawn sizes (176/108 fixed). Undo/menu click coordinates still pass unchanged.
 - **Affects:** `src/player.rs` (chip, transport sizes, seek row), `src/player_ui.rs` (`player_bar_width/x`, `bar_transport_w`), `src/layout.rs` (bar spans the column; tests), `src/main.rs` (bar height 86/114), `src/tests.rs` (geometry assertions), `README.md`.
+
+### DEC-0060: Follow the new full-width player reference in every sidebar state
+- **Date:** 2026-12-25
+- **Status:** Accepted
+- **Decided by:** User (new screenshot explicitly replaces the previous player reference; compact sidebar behavior remains required)
+- **Context:** The previous implementation changed the horizontal bar into a vertical player when the sidebar settled into its compact rail. The new screenshot shows a larger horizontal player spanning nearly the whole window, with artwork and title at left, large centered transport, a centered seek row beneath, and volume and page actions at right.
+- **Decision:** Keep one horizontal player at all sidebar widths. It spans the window with 8pt side margins, floats 12pt above the bottom, and reserves the sidebar's lower area while visible. Use a 76pt artwork, 60pt play circle, centered 22pt seek strip, and the existing volume icon with its slider/mute popup. Keep Lyrics and Queue in the right cluster; put less-used actions in More and keep Now Playing on the track chip. Remove the vertical rail player and its duplicate transport/seek actions. Keep the app's existing theme palette and preserve other player actions.
+- **Alternatives rejected:** Keeping the rail handoff (contradicts both the new screenshot and the compact-sidebar requirement); drawing both players (duplicates playback controls and seek state); expanding the new bar beyond the existing theme system (the screenshot establishes layout, while style colors remain user-selectable).
+- **Consequences:** Compact sidebar navigation keeps its full height above the bar; the search page still knows when the sidebar is a rail via `compact_player`. Existing Now Playing navigation remains on the track chip. The full-width geometry and compact-sidebar screenshot test must stay coupled to layout changes.
+- **Affects:** `src/layout.rs`, `src/main.rs`, `src/player.rs`, `src/player_ui.rs`, `src/sidebar.rs`, `src/playback.rs`, `src/tests.rs`, `ARCHITECTURE.md`.
 
 ### DEC-0059: Recover JSON stores when the primary file cannot be read
 - **Date:** 2026-12-25
